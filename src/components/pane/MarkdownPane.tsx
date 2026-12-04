@@ -1,15 +1,15 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import DOMPurify from 'dompurify';
-import type { PaneItem, TabItem } from '../../types';
+import type { PaneItem, TabItem, RecentItem } from '../../types';
 import { TabBar } from './TabBar';
 import { SearchBar } from './SearchBar';
 import { DiffViewer } from './DiffViewer';
 import { usePaneContext, useUIContext, useWorkspaceContext } from '../../contexts';
 import { useMermaidRenderer } from '../../hooks/useMermaidRenderer';
 import { setDraggingTab, getDraggingTab } from '../../utils/dragState';
+import { MARKDOWN_PURIFY_CONFIG, handleCodeBlockCopyClick } from '../../utils/markdownDom';
 import { WelcomeView } from './WelcomeView';
-import type { RecentItem } from '../../types';
 
 export interface MarkdownPaneProps {
   pane: PaneItem;
@@ -53,14 +53,10 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     splitPaneWithTab,
     handleClosePane,
     handleMoveTab,
+    updateTabScrollTop,
   } = usePaneContext();
 
-  const {
-    effectiveTheme,
-    searchPaneId,
-    handleCloseSearch,
-  } = useUIContext();
-
+  const { effectiveTheme, searchPaneId, handleCloseSearch } = useUIContext();
   const { folderPath } = useWorkspaceContext();
 
   const isActivePane = pane.id === activePaneId;
@@ -75,54 +71,62 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   const selectedFilePath = activeTab?.filePath || null;
   const selectedFileName = activeTab?.fileName || null;
 
-  // ホットリフレッシュ時のスクロール位置保持用
-  const prevFilePathRef = useRef<string | null>(null);
+  // ホットリフレッシュ時およびセッション復元用のスクロール位置記録
+  const prevTabIdRef = useRef<string | null>(null);
   const currentScrollTopRef = useRef<number>(0);
+  const scrollSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeTabScrollTopRef = useRef<number>(activeTab?.scrollTop ?? 0);
 
-  // ユーザーのスクロール位置をリアルタイムに記録
+  const activeTabId = activeTab?.id ?? null;
+  const isDiffTab = Boolean(activeTab?.isDiff);
+
+  useEffect(() => {
+    activeTabScrollTopRef.current = activeTab?.scrollTop ?? 0;
+  }, [activeTab?.scrollTop]);
+
   const handleScroll = useCallback(() => {
-    if (containerRef.current) {
-      currentScrollTopRef.current = containerRef.current.scrollTop;
-    }
-  }, []);
+    if (!containerRef.current) return;
+    const scrollTop = containerRef.current.scrollTop;
+    currentScrollTopRef.current = scrollTop;
 
+    if (activeTabId && !isDiffTab) {
+      if (scrollSaveTimerRef.current) {
+        clearTimeout(scrollSaveTimerRef.current);
+      }
+      scrollSaveTimerRef.current = setTimeout(() => {
+        scrollSaveTimerRef.current = null;
+        updateTabScrollTop(pane.id, activeTabId, scrollTop);
+      }, 250);
+    }
+  }, [activeTabId, isDiffTab, pane.id, updateTabScrollTop]);
+
+  // activeTab が切り替わって .markdown-body がマウントされた際にも確実にリスナーを登録
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     container.addEventListener('scroll', handleScroll, { passive: true });
     return () => {
       container.removeEventListener('scroll', handleScroll);
+      if (scrollSaveTimerRef.current) {
+        clearTimeout(scrollSaveTimerRef.current);
+        scrollSaveTimerRef.current = null;
+        // タブ切替・アンマウント時に未保存の最新スクロール位置をフラッシュ
+        if (activeTabId && !isDiffTab) {
+          updateTabScrollTop(pane.id, activeTabId, currentScrollTopRef.current);
+        }
+      }
     };
-  }, [handleScroll]);
-
-
-  // DOMPurify のサニタイズ設定
-  // Windowsドライブレター(C:\等)、file:、data:、相対パスを許可してローカル画像パスが削除されるのを防ぐ
-  const purifyConfig = useMemo(
-    () => ({
-      USE_PROFILES: { html: true, svg: true, svgFilters: true },
-      ADD_TAGS: ['input', 'button', 'foreignObject', 'style'], // タスクリスト、MermaidおよびコードブロックUI用
-      ADD_ATTR: [
-        'class', 'checked', 'disabled', 'type', 'target', 'rel', 'id', 'src', 'alt', 'width', 'height', 'loading',
-        'data-lang', 'data-view', 'title', 'aria-label', 'viewBox', 'd', 'x', 'y', 'rx', 'ry', 'fill',
-        'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'style', 'transform'
-      ],
-      ALLOW_DATA_ATTR: true,
-      ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file|data):|[^a-z]|[a-z+.-]+(?:[^a-z+.:-]|$)|\b[a-zA-Z]:|^[a-zA-Z]:)/i,
-    }),
-    []
-  );
+  }, [handleScroll, activeTabId, isDiffTab, pane.id, updateTabScrollTop]);
 
   // 初期サニタイズ（テキスト等の即時表示用）
   const initialSanitized = useMemo(() => {
     if (!content) return '';
-    return DOMPurify.sanitize(content, purifyConfig);
-  }, [content, purifyConfig]);
+    return DOMPurify.sanitize(content, MARKDOWN_PURIFY_CONFIG);
+  }, [content]);
 
   // 画像置換が完了したHTML
   const [replacedState, setReplacedState] = useState<{ content: string; html: string } | null>(null);
 
-  // content が更新された直後は initialSanitized、画像置換完了後は replacedState.html を使用
   const displayHtml =
     replacedState && replacedState.content === content ? replacedState.html : initialSanitized;
 
@@ -177,13 +181,13 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     };
   }, [content, initialSanitized, selectedFilePath, folderPath, activeTab?.isStandalone]);
 
-  // content / displayHtml 更新時のスクロール位置復元
+  // content / displayHtml 更新時のスクロール位置復元（scrollTop保存による再実行を防ぐ）
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
-    if (prevFilePathRef.current === selectedFilePath && selectedFilePath !== null) {
-      // 同一ファイルのリロード（ホットリフレッシュ） -> 直前のスクロール位置を維持
+    if (prevTabIdRef.current === activeTabId && activeTabId !== null) {
+      // 同一タブのリロード（ホットリフレッシュ） -> 直前のスクロール位置を維持
       const savedScroll = currentScrollTopRef.current;
       requestAnimationFrame(() => {
         if (containerRef.current) {
@@ -191,9 +195,9 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
         }
       });
     } else {
-      // 別ファイルに切り替わった場合
-      prevFilePathRef.current = selectedFilePath;
-      const initialScroll = activeTab?.scrollTop ?? 0;
+      // 別タブに切り替わった場合
+      prevTabIdRef.current = activeTabId;
+      const initialScroll = activeTabScrollTopRef.current;
       currentScrollTopRef.current = initialScroll;
       requestAnimationFrame(() => {
         if (containerRef.current) {
@@ -201,7 +205,7 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
         }
       });
     }
-  }, [displayHtml, selectedFilePath, activeTab?.scrollTop]);
+  }, [displayHtml, activeTabId]);
 
   // コードブロック（pre要素）へのコピーボタン動的追加
   useEffect(() => {
@@ -210,7 +214,6 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
 
     const preElements = container.querySelectorAll('pre');
     preElements.forEach((pre) => {
-      // code-block-container 内には既にヘッダーにコピーボタンがあるためスキップ
       if (pre.closest('.code-block-container') || pre.querySelector('.code-copy-btn')) return;
 
       const btn = document.createElement('button');
@@ -235,43 +238,11 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   }, [displayHtml]);
 
   const handleHtmlClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const target = e.target as HTMLElement;
-
-    // コードブロックのコピーボタン処理 (既存.code-copy-btn および 新規.code-block-copy-btn)
-    const copyBtn = target.closest('.code-copy-btn, .code-block-copy-btn') as HTMLButtonElement | null;
-    if (copyBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      const container = copyBtn.closest('.code-block-container');
-      const pre = container ? container.querySelector('pre') : copyBtn.closest('pre');
-      if (!pre) return;
-      const code = pre.querySelector('code');
-      // code要素から純粋なコード本文を抽出
-      const text = code ? code.textContent || '' : (pre.textContent || '').replace(/コピー(完了)?$/, '');
-
-      const existingTimer = copyBtn.getAttribute('data-timer-id');
-      if (existingTimer) {
-        window.clearTimeout(parseInt(existingTimer, 10));
-      }
-
-      navigator.clipboard.writeText(text).then(() => {
-        copyBtn.classList.add('copied');
-        const textSpan = copyBtn.querySelector('.code-copy-text, .copy-btn-text');
-        if (textSpan) textSpan.textContent = 'コピー完了';
-        copyBtn.setAttribute('title', 'コピー完了');
-        const timerId = window.setTimeout(() => {
-          copyBtn.classList.remove('copied');
-          if (textSpan) textSpan.textContent = 'コピー';
-          copyBtn.setAttribute('title', 'コードをコピー');
-          copyBtn.removeAttribute('data-timer-id');
-        }, 2000);
-        copyBtn.setAttribute('data-timer-id', timerId.toString());
-      }).catch((err) => {
-        console.error('クリップボードへのコピーに失敗しました:', err);
-      });
+    if (handleCodeBlockCopyClick(e)) {
       return;
     }
 
+    const target = e.target as HTMLElement;
     const a = target.closest('a');
     if (a) {
       e.preventDefault();
@@ -282,14 +253,22 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
     }
   };
 
+  const isInternalDrag = (e: React.DragEvent) =>
+    Boolean(getDraggingTab()) || e.dataTransfer.types.includes('application/json');
+
   const handleDragOver = (e: React.DragEvent) => {
+    // 外部ファイルのドラッグは App レベルへ伝播させる
+    if (!isInternalDrag(e)) {
+      setIsEdgeSplitOver(false);
+      return;
+    }
+
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = 'move';
 
     if (canSplit && paneRef.current) {
       const rect = paneRef.current.getBoundingClientRect();
-      // 右端25%かつ80px以上右側の領域であれば新規ペイン分割移動ガイドを表示
       const isRightEdge = e.clientX > rect.right - Math.max(80, rect.width * 0.25);
       setIsEdgeSplitOver(isRightEdge);
       return;
@@ -304,13 +283,17 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   };
 
   const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-
     const wasSplitOver = isEdgeSplitOver;
     setIsEdgeSplitOver(false);
 
-    // 1. dragState モジュールからの高速取得
+    // 外部ファイルのドロップは App レベルへ伝播させる
+    if (!isInternalDrag(e)) {
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+
     const dragging = getDraggingTab();
     setDraggingTab(null);
 
@@ -323,7 +306,6 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
       return;
     }
 
-    // 2. dataTransfer からのフォールバック取得
     const internalData =
       e.dataTransfer.getData('application/json') || e.dataTransfer.getData('text/plain');
     if (internalData) {
@@ -345,7 +327,7 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
   };
 
   return (
-    <div 
+    <div
       ref={paneRef}
       className={`pane ${isActivePane ? 'active-pane' : ''}`}
       data-pane-id={pane.id}
@@ -366,7 +348,7 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
         onSelectTab={(tabId) => handleSelectTab(pane.id, tabId)}
         onCloseTab={(tabId) => handleCloseTab(pane.id, tabId)}
         onMoveTab={handleMoveTab}
-        onSplitPane={canSplit ? () => handleSplitPane(pane.id) : undefined}
+        onSplitPane={() => handleSplitPane(pane.id)}
         onClosePane={canClosePane ? () => handleClosePane(pane.id) : undefined}
         canSplit={canSplit}
         canClosePane={canClosePane}
@@ -377,7 +359,12 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
       <div className="pane-content">
         {activeTab ? (
           activeTab.isDiff ? (
-            <DiffViewer tab={activeTab} effectiveTheme={effectiveTheme} />
+            <DiffViewer
+              key={activeTab.id}
+              tab={activeTab}
+              effectiveTheme={effectiveTheme}
+              isActivePane={isActivePane}
+            />
           ) : (
             <div
               className="markdown-container"
@@ -403,6 +390,7 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
                 containerRef={containerRef}
                 isOpen={isSearchOpen}
                 onClose={handleCloseSearch}
+                contentKey={displayHtml}
               />
               <div
                 ref={containerRef}
@@ -412,26 +400,24 @@ export const MarkdownPane: React.FC<MarkdownPaneProps> = ({
               />
             </div>
           )
+        ) : isFirstPane || panes.length === 1 ? (
+          <WelcomeView
+            onOpenFile={onOpenFile || (() => {})}
+            onOpenFolder={onOpenFolder || (() => {})}
+            onQuickOpen={onQuickOpen || (() => {})}
+            onSelectRecent={onSelectRecent || (() => {})}
+            recentItems={recentItems || []}
+            onClearRecent={onClearRecent || (() => {})}
+            onRemoveRecent={onRemoveRecent}
+          />
         ) : (
-          isFirstPane || panes.length === 1 ? (
-            <WelcomeView
-              onOpenFile={onOpenFile || (() => {})}
-              onOpenFolder={onOpenFolder || (() => {})}
-              onQuickOpen={onQuickOpen || (() => {})}
-              onSelectRecent={onSelectRecent || (() => {})}
-              recentItems={recentItems || []}
-              onClearRecent={onClearRecent || (() => {})}
-              onRemoveRecent={onRemoveRecent}
-            />
-          ) : (
-            <div className="compact-empty-state">
-              <div className="compact-empty-icon">📄</div>
-              <div className="compact-empty-title">タブが開かれていません</div>
-              <div className="compact-empty-desc">
-                ファイルを開くか、別のペインからタブをドラッグして移動してください。
-              </div>
+          <div className="compact-empty-state">
+            <div className="compact-empty-icon">📄</div>
+            <div className="compact-empty-title">タブが開かれていません</div>
+            <div className="compact-empty-desc">
+              ファイルを開くか、別のペインからタブをドラッグして移動してください。
             </div>
-          )
+          </div>
         )}
       </div>
     </div>

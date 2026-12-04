@@ -17,9 +17,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(__dirname, 'index.html'),
-        mermaidRenderer: resolve(__dirname, 'mermaid-renderer.html'),
       },
     },
   },
 })
-

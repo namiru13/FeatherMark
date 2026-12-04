@@ -1,5 +1,6 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { openWithDefaultSize } from '../utils/dialog';
 import type { PaneItem, TabItem } from '../types';
 import { generateId } from '../utils/id';
@@ -54,16 +55,16 @@ export function useFileOperations({
       path: string,
       initialHash?: string | null,
       targetPaneId?: string,
-      forceNew?: boolean
+      forceNew?: boolean,
+      isStandalone?: boolean
     ) => {
       const targetId = targetPaneId || activePaneId;
       const targetPane = panes.find((p) => p.id === targetId);
 
-      // 対象ペインに既に開かれているファイルの場合は新規追加せず既存タブを選択（forceNew時はスキップして新規タブを開く）
       if (!forceNew && targetPane) {
         const normPath = normalizePath(path);
         const existingTab = targetPane.tabs.find(
-          (t) => normalizePath(t.filePath) === normPath
+          (t) => !t.isDiff && !t.isGitDiff && normalizePath(t.filePath) === normPath
         );
 
         if (existingTab) {
@@ -88,6 +89,7 @@ export function useFileOperations({
           filePath,
           fileName: filename,
           content: text,
+          isStandalone,
         };
 
         addTabToPane(targetId, newTab);
@@ -106,6 +108,76 @@ export function useFileOperations({
     [activePaneId, addTabToPane, handleSelectTab, panes, scrollToAnchor, setActivePaneId, onError, onAddRecentItem]
   );
 
+  // Tauri v2 ネイティブファイルドラッグ＆ドロップイベント（実ファイルパスを取得可能）
+  const handleSelectFileRef = useRef(handleSelectFile);
+  useEffect(() => {
+    handleSelectFileRef.current = handleSelectFile;
+  }, [handleSelectFile]);
+
+  const onErrorRef = useRef(onError);
+  useEffect(() => {
+    onErrorRef.current = onError;
+  }, [onError]);
+
+  useEffect(() => {
+    if (!isTauri) return;
+
+    let unlisten: (() => void) | undefined;
+    let isMounted = true;
+
+    getCurrentWebviewWindow()
+      .onDragDropEvent((event) => {
+        if (!isMounted) return;
+        const payload = event.payload;
+        if (payload.type === 'enter' || payload.type === 'over') {
+          if (!isDraggingTab()) {
+            setIsDragging(true);
+          }
+        } else if (payload.type === 'leave') {
+          setIsDragging(false);
+        } else if (payload.type === 'drop') {
+          setIsDragging(false);
+          const droppedPaths = payload.paths || [];
+          const mdPaths = droppedPaths.filter((p) => isMarkdownFile(p));
+          if (mdPaths.length === 0) {
+            if (droppedPaths.length > 0) {
+              onErrorRef.current?.('Markdown (.md, .markdown) ファイルをドロップしてください。');
+            }
+            return;
+          }
+          const seenPaths = new Set<string>();
+          const uniqueMdPaths = mdPaths.filter((p) => {
+            const norm = normalizePath(p);
+            if (seenPaths.has(norm)) return false;
+            seenPaths.add(norm);
+            return true;
+          });
+          // 複数ファイル同時ドロップ時も順序保証・重複抑止のため順次オープン
+          void (async () => {
+            for (const mdPath of uniqueMdPaths) {
+              if (!isMounted) break;
+              await handleSelectFileRef.current(mdPath, null, undefined, false, true);
+            }
+          })();
+        }
+      })
+      .then((fn) => {
+        if (isMounted) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch((err) => {
+        console.warn('Failed to listen to native drag-drop event:', err);
+      });
+
+    return () => {
+      isMounted = false;
+      unlisten?.();
+    };
+  }, []);
+
   const handleDropFile = useCallback(
     (filePath: string, targetPaneId: string) => {
       handleSelectFile(filePath, null, targetPaneId);
@@ -113,7 +185,6 @@ export function useFileOperations({
     [handleSelectFile]
   );
 
-  // クイックオープンからのファイル選択処理（既存タブがあれば切り替え、なければ新規オープン）
   const handleQuickOpenFile = useCallback(
     (targetFilePath: string) => {
       const found = findTabByPath(panes, targetFilePath);
@@ -127,12 +198,13 @@ export function useFileOperations({
     [panes, setActivePaneId, handleSelectTab, handleSelectFile]
   );
 
-  // 全ペインで開かれている全タブの一覧（クイックオープン候補用）
+  // 全ペインで開かれている実ファイルタブの一覧（Diff仮想タブは除外）
   const allOpenTabs = useMemo(() => {
     const list: { filePath: string; fileName: string }[] = [];
     const seen = new Set<string>();
     for (const p of panes) {
       for (const t of p.tabs) {
+        if (t.isDiff || t.isGitDiff || !t.filePath) continue;
         const norm = normalizePath(t.filePath);
         if (!seen.has(norm)) {
           seen.add(norm);
@@ -156,43 +228,48 @@ export function useFileOperations({
         multiple: false,
         directory: false,
         title: 'Markdownファイルを選択',
-        filters: [{
-          name: 'Markdown',
-          extensions: ['md', 'markdown', 'mdown', 'mkd', 'mdx'],
-        }],
+        filters: [
+          {
+            name: 'Markdown',
+            extensions: ['md', 'markdown', 'mdown', 'mkd', 'mdx'],
+          },
+        ],
       });
       if (!selected) return;
       const selectedPath = Array.isArray(selected) ? selected[0] : selected;
       if (!selectedPath) return;
 
-      const [path, text] = await invoke<[string, string]>('read_md_file', { path: selectedPath });
-      const filename = getPathBaseName(path) || 'Untitled';
-
       const targetPane = panes.find((p) => p.id === activePaneId);
-      const normPath = normalizePath(path);
+      const normSelected = normalizePath(selectedPath);
       const existingTab = targetPane?.tabs.find(
-        (t) => normalizePath(t.filePath) === normPath
+        (t) => !t.isDiff && !t.isGitDiff && normalizePath(t.filePath) === normSelected
       );
+
+      let resolvedPath = selectedPath;
+      let filename = getPathBaseName(selectedPath) || 'Untitled';
 
       if (existingTab) {
         handleSelectTab(activePaneId, existingTab.id);
+        resolvedPath = existingTab.filePath;
+        filename = existingTab.fileName;
       } else {
+        const [path, text] = await invoke<[string, string]>('read_md_file', { path: selectedPath });
+        resolvedPath = path;
+        filename = getPathBaseName(path) || 'Untitled';
         const newTab: TabItem = {
           id: generateId(),
           filePath: path,
           fileName: filename,
           content: text,
         };
-
         addTabToPane(activePaneId, newTab);
       }
 
-      // 親ディレクトリの自動判定とサイドバー読み込み
-      const parentDir = getParentDirPath(path);
+      const parentDir = getParentDirPath(resolvedPath);
       const parentDirName = parentDir ? getPathBaseName(parentDir) : null;
-      const isAlreadyInFolder = folderPath ? isSubpathOf(path, folderPath) : false;
+      const isAlreadyInFolder = folderPath ? isSubpathOf(resolvedPath, folderPath) : false;
 
-      onAddRecentItem?.({ path, name: filename, isDir: false });
+      onAddRecentItem?.({ path: resolvedPath, name: filename, isDir: false });
 
       if (!isAlreadyInFolder && parentDir && parentDirName) {
         setFolderPath(parentDir);
@@ -217,23 +294,14 @@ export function useFileOperations({
     onAddRecentItem,
   ]);
 
-  // ドラッグ関連ハンドラ
   const handleDragEnter = useCallback((e: React.DragEvent<HTMLDivElement>) => {
-    // タブのDnD中または内部JSONデータの場合はファイルドロップオーバーレイを表示しない
     if (isDraggingTab() || e.dataTransfer.types.includes('application/json')) return;
-    // 外部ファイルのドラッグの場合のみオーバーレイを表示
-    if (!e.dataTransfer.types.includes('Files') && !e.dataTransfer.types.includes('text/plain')) return;
-    // タブのドラッグ（text/plainに内部JSONが入っている）は除外
+    if (!e.dataTransfer.types.includes('Files')) return;
     e.preventDefault();
     setIsDragging(true);
   }, []);
 
   const handleDragOver = useCallback((e: React.DragEvent<HTMLDivElement>) => {
-    // タブのDnD中はApp.tsxレベルのDragOverをブロックしない（MarkdownPane/TabBarのドロップが機能するように）
-    if (isDraggingTab() || e.dataTransfer.types.includes('application/json')) {
-      e.preventDefault();
-      return;
-    }
     e.preventDefault();
   }, []);
 
@@ -242,17 +310,16 @@ export function useFileOperations({
     setIsDragging(false);
   }, []);
 
-
-  // ファイル/フォルダがドロップされた時の処理
+  // HTML5ファイルドロップ（非Tauri環境用フォールバック）
   const handleDrop = useCallback(
     async (e: React.DragEvent<HTMLDivElement>) => {
       e.preventDefault();
       e.stopPropagation();
       setIsDragging(false);
 
-      // タブのDnD中（内部転送）はファイルドロップとして処理しない
-      if (isDraggingTab()) return;
-      if (e.dataTransfer.types.includes('application/json')) return;
+      if (isDraggingTab() || e.dataTransfer.types.includes('application/json')) return;
+      // Tauri環境ではネイティブ onDragDropEvent で実パス付きで処理するため二重読み込みを回避
+      if (isTauri) return;
 
       const files = e.dataTransfer?.files;
       if (!files || files.length === 0) return;
@@ -264,41 +331,21 @@ export function useFileOperations({
       }
 
       try {
-        // Tauri環境ではfile.pathからファイルパスを取得してread_md_fileで正規化されたHTMLを取得
-        const droppedPath = (file as unknown as { path?: string }).path || '';
-        if (isTauri && droppedPath) {
-          const [filePath, text] = await invoke<[string, string]>('read_md_file', { path: droppedPath });
-          const filename = getPathBaseName(filePath) || file.name;
-          const newTab: TabItem = {
-            id: generateId(),
-            filePath,
-            fileName: filename,
-            content: text,
-            isStandalone: true,
-          };
-          addTabToPane(activePaneId, newTab);
-          onAddRecentItem?.({ path: filePath, name: filename, isDir: false });
-        } else {
-          // 非Tauri環境フォールバック
-          const text = await file.text();
-          const html = await invoke<string>('parse_markdown', { md: text });
-          const newTab: TabItem = {
-            id: generateId(),
-            filePath: droppedPath,
-            fileName: file.name,
-            content: html,
-            isStandalone: true,
-          };
-          addTabToPane(activePaneId, newTab);
-          if (droppedPath) {
-            onAddRecentItem?.({ path: droppedPath, name: file.name, isDir: false });
-          }
-        }
+        const text = await file.text();
+        const html = await invoke<string>('parse_markdown', { md: text });
+        const newTab: TabItem = {
+          id: generateId(),
+          filePath: '',
+          fileName: file.name,
+          content: html,
+          isStandalone: true,
+        };
+        addTabToPane(activePaneId, newTab);
       } catch {
         onError?.('ファイルの読み込みに失敗しました。');
       }
     },
-    [activePaneId, addTabToPane, onError, onAddRecentItem]
+    [activePaneId, addTabToPane, onError]
   );
 
   return {

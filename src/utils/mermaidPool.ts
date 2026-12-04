@@ -4,11 +4,12 @@
  * 非表示の DOM コンテナを使用してレンダリングし、SVG 文字列を取得する。
  */
 
-// Mermaidの型（ダイナミックインポート用）
 type MermaidAPI = {
   initialize: (config: Record<string, unknown>) => void;
   render: (id: string, text: string, container?: Element) => Promise<{ svg: string }>;
 };
+
+const MAX_CACHE_SIZE = 100;
 
 export class MermaidPool {
   private mermaid: MermaidAPI | null = null;
@@ -17,6 +18,8 @@ export class MermaidPool {
   private cache = new Map<string, string>();
   private idleTimeoutId: ReturnType<typeof setTimeout> | null = null;
   private reqCounter = 0;
+  // Mermaidグローバル設定の競合を防ぐ直列化キュー
+  private renderQueue: Promise<unknown> = Promise.resolve();
 
   // 3分（180秒）のアイドル自動破棄
   private readonly IDLE_TTL = 3 * 60 * 1000;
@@ -28,11 +31,17 @@ export class MermaidPool {
     if (this.mermaid) return this.mermaid;
 
     if (!this.loadPromise) {
-      this.loadPromise = import('mermaid').then((mod) => {
-        const mermaid = mod.default;
-        this.mermaid = mermaid;
-        return mermaid;
-      });
+      this.loadPromise = import('mermaid')
+        .then((mod) => {
+          const mermaid = mod.default;
+          this.mermaid = mermaid;
+          return mermaid;
+        })
+        .catch((err) => {
+          // ロード失敗時に再試行できるようPromiseをリセット
+          this.loadPromise = null;
+          throw err;
+        });
     }
 
     return this.loadPromise;
@@ -46,14 +55,17 @@ export class MermaidPool {
     this.currentTheme = theme;
     mermaid.initialize({
       startOnLoad: false,
-      securityLevel: 'loose',
+      securityLevel: 'strict',
       theme: theme === 'dark' ? 'dark' : 'default',
-      themeVariables: theme === 'dark' ? {
-        darkMode: true,
-        background: '#0d1117',
-      } : {
-        darkMode: false,
-      },
+      themeVariables:
+        theme === 'dark'
+          ? {
+              darkMode: true,
+              background: '#0d1117',
+            }
+          : {
+              darkMode: false,
+            },
       fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
     });
   }
@@ -86,51 +98,71 @@ export class MermaidPool {
     }, this.IDLE_TTL);
   }
 
+  private setCache(key: string, value: string) {
+    if (this.cache.size >= MAX_CACHE_SIZE) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.cache.delete(oldestKey);
+      }
+    }
+    this.cache.set(key, value);
+  }
+
   /**
-   * Mermaid 図をレンダリングして SVG 文字列を取得
+   * Mermaid 図をレンダリングして SVG 文字列を取得（直列実行でグローバル状態競合を防止）
    */
-  public async render(code: string, theme: 'light' | 'dark'): Promise<string> {
+  public render(code: string, theme: 'light' | 'dark'): Promise<string> {
     const trimmedCode = code.trim();
     if (!trimmedCode) {
-      return '';
+      return Promise.resolve('');
     }
 
     const cacheKey = `${theme}:::${trimmedCode}`;
     const cached = this.cache.get(cacheKey);
     if (cached) {
       this.resetIdleTimer();
-      return cached;
+      return Promise.resolve(cached);
     }
 
-    // Mermaid を遅延ロード
-    const mermaid = await this.loadMermaid();
-    this.updateTheme(mermaid, theme);
-    this.resetIdleTimer();
+    const task = this.renderQueue.then(async () => {
+      // キュー待機中に別タスクが同図をキャッシュしていた場合は即返す
+      const cachedAgain = this.cache.get(cacheKey);
+      if (cachedAgain) {
+        this.resetIdleTimer();
+        return cachedAgain;
+      }
 
-    const container = this.createContainer();
-    const renderId = `mermaid_render_${this.reqCounter}_${Date.now()}`;
+      const mermaid = await this.loadMermaid();
+      this.updateTheme(mermaid, theme);
+      this.resetIdleTimer();
 
-    try {
-      const { svg } = await mermaid.render(renderId, trimmedCode, container);
-      this.cache.set(cacheKey, svg);
-      return svg;
-    } catch (err: unknown) {
-      // レンダリング失敗時の残留DOM要素を除去
+      const container = this.createContainer();
+      const renderId = `mermaid_render_${this.reqCounter}_${Date.now()}`;
+
       try {
-        const stray = document.querySelectorAll(`[id^="${renderId}"], [id^="d${renderId}"]`);
-        stray.forEach((el) => el.remove());
-      } catch {
-        // ignore
-      }
+        const { svg } = await mermaid.render(renderId, trimmedCode, container);
+        this.setCache(cacheKey, svg);
+        return svg;
+      } catch (err: unknown) {
+        try {
+          const stray = document.querySelectorAll(`[id^="${renderId}"], [id^="d${renderId}"]`);
+          stray.forEach((el) => el.remove());
+        } catch {
+          // ignore
+        }
 
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      throw new Error(errorMessage);
-    } finally {
-      // コンテナを破棄
-      if (container.isConnected) {
-        container.remove();
+        const errorMessage = err instanceof Error ? err.message : String(err);
+        throw new Error(errorMessage);
+      } finally {
+        if (container.isConnected) {
+          container.remove();
+        }
       }
-    }
+    });
+
+    // キューの次タスクが前エラーで止まらないようにする
+    this.renderQueue = task.catch(() => undefined);
+    return task;
   }
 
   /**
@@ -144,7 +176,6 @@ export class MermaidPool {
 
     this.cache.clear();
     this.currentTheme = null;
-    // mermaid モジュール自体は保持（再ロードは高コスト）
   }
 }
 

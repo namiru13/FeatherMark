@@ -37,8 +37,7 @@ pub fn open_folder() -> Result<String, String> {
     }
 }
 
-#[tauri::command]
-pub fn read_directory(path: String) -> Result<Vec<FileEntry>, String> {
+pub fn read_directory_sync(path: String) -> Result<Vec<FileEntry>, String> {
     let dir_path = Path::new(&path);
     if !dir_path.is_dir() {
         return Err("指定されたパスはディレクトリではありません".to_string());
@@ -84,7 +83,13 @@ pub fn read_directory(path: String) -> Result<Vec<FileEntry>, String> {
 }
 
 #[tauri::command]
-pub fn read_md_file(path: String) -> Result<(String, String), String> {
+pub async fn read_directory(path: String) -> Result<Vec<FileEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_directory_sync(path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub fn read_md_file_sync(path: String) -> Result<(String, String), String> {
     match fs::read_to_string(&path) {
         Ok(content) => {
             let html = parse_markdown_to_html(&content);
@@ -92,6 +97,13 @@ pub fn read_md_file(path: String) -> Result<(String, String), String> {
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+#[tauri::command]
+pub async fn read_md_file(path: String) -> Result<(String, String), String> {
+    tauri::async_runtime::spawn_blocking(move || read_md_file_sync(path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// 指定した外部アプリケーション（VS Code、メモ帳、既定のアプリ、カスタムアプリ）でファイルまたはフォルダを開く
@@ -136,12 +148,14 @@ pub fn reveal_in_explorer(path: String) -> Result<(), String> {
 
     #[cfg(windows)]
     {
+        // explorer.exe /select, はバックスラッシュ区切りを要求する
+        let win_path = path.replace('/', "\\");
         let mut cmd = std::process::Command::new("explorer");
         if target.is_dir() {
-            cmd.arg(&path);
+            cmd.arg(&win_path);
         } else {
             // ファイルの場合は選択状態で開く
-            cmd.arg(format!("/select,{}", path));
+            cmd.arg(format!("/select,{}", win_path));
         }
         cmd.spawn()
             .map(|_| ())
@@ -212,22 +226,28 @@ fn open_with_vscode(path: &str) -> Result<(), String> {
             }
         }
 
-        // 直接の Code.exe が見当たらない場合、PATH の code (code.cmd) を起動
+        // 直接の Code.exe が見当たらない場合、cmd.exe 経由のメタ文字解釈を避けるため code.cmd を直接試行
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let status = std::process::Command::new("cmd")
+        if std::process::Command::new("code.cmd")
             .creation_flags(CREATE_NO_WINDOW)
-            .args(["/c", "code", path])
-            .spawn();
+            .arg(path)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
 
-        match status {
-            Ok(_) => Ok(()),
-            Err(e) => Err(format!(
+        std::process::Command::new("code")
+            .creation_flags(CREATE_NO_WINDOW)
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!(
                 "VS Code の起動に失敗しました。VS Code がインストールされ、PATH に登録されていることを確認してください: {}",
                 e
-            )),
-        }
+            ))
     }
 
     #[cfg(target_os = "macos")]
@@ -353,6 +373,9 @@ pub fn reset_windows_file_dialog_size() {
             .unwrap_or_default(),
         Err(_) => return,
     };
+    if exe_name.is_empty() {
+        return;
+    }
 
     let subkey: Vec<u16> = std::ffi::OsStr::new("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ComDlg32\\CIDSizeMRU")
         .encode_wide()
@@ -392,13 +415,15 @@ pub fn reset_windows_file_dialog_size() {
 
             let val_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
             if let Ok(entry_num) = val_name.parse::<u32>() {
-                if data_len >= 2 {
-                    let u16_slice = std::slice::from_raw_parts(
-                        data_buf.as_ptr() as *const u16,
-                        (data_len / 2) as usize,
-                    );
-                    let data_str = String::from_utf16_lossy(u16_slice).to_lowercase();
-                    if (!exe_name.is_empty() && data_str.contains(&exe_name)) || data_str.contains("app.exe") {
+                let valid_len = (data_len as usize).min(data_buf.len());
+                if valid_len >= 2 {
+                    // アライメント違反（UB）を避けるためバイトチャンクから安全に UTF-16 を復元
+                    let u16_vec: Vec<u16> = data_buf[..valid_len]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let data_str = String::from_utf16_lossy(&u16_vec).to_lowercase();
+                    if data_str.contains(&exe_name) {
                         to_delete.push((val_name, entry_num));
                     }
                 }
@@ -430,10 +455,10 @@ pub fn reset_windows_file_dialog_size() {
         let mut mru_type = 0u32;
 
         if RegQueryValueExW(hkey, mru_name.as_ptr(), std::ptr::null_mut(), &mut mru_type, mru_buf.as_mut_ptr(), &mut mru_len) == ERROR_SUCCESS {
-            let count = (mru_len / 4) as usize;
-            let mut new_mru: Vec<u8> = Vec::with_capacity(mru_len as usize);
-            let raw_slice = std::slice::from_raw_parts(mru_buf.as_ptr() as *const u32, count);
-            for &id in raw_slice {
+            let valid_len = (mru_len as usize).min(mru_buf.len());
+            let mut new_mru: Vec<u8> = Vec::with_capacity(valid_len);
+            for chunk in mru_buf[..valid_len].chunks_exact(4) {
+                let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 if !delete_ids.contains(&id) {
                     new_mru.extend_from_slice(&id.to_le_bytes());
                 }
@@ -474,13 +499,11 @@ mod tests {
     #[test]
     fn test_get_cli_args() {
         let args = get_cli_args();
-        // 呼び出しでpanicしないことを検証
         let _ = args.len();
     }
 
     #[test]
     fn test_open_in_app_errors() {
-        // 存在しないパス
         let res_nonexistent = open_in_app(
             "C:\\nonexistent_file_123456789.md".to_string(),
             "vscode".to_string(),
@@ -489,7 +512,6 @@ mod tests {
         assert!(res_nonexistent.is_err());
         assert!(res_nonexistent.unwrap_err().contains("見つかりません"));
 
-        // 存在するテンポラリファイルを作成
         let temp_dir = std::env::temp_dir().join(format!(
             "md_viewer_open_test_{}",
             std::time::SystemTime::now()
@@ -502,12 +524,10 @@ mod tests {
         fs::write(&test_file, "# Test").unwrap();
         let path_str = test_file.to_string_lossy().into_owned();
 
-        // 不明なアプリケーション種別
         let res_unknown = open_in_app(path_str.clone(), "unknown_app".to_string(), None);
         assert!(res_unknown.is_err());
         assert!(res_unknown.unwrap_err().contains("不明なアプリケーション"));
 
-        // カスタムエディタでパスが空の場合
         let res_empty_custom = open_in_app(path_str, "custom".to_string(), Some("".to_string()));
         assert!(res_empty_custom.is_err());
         assert!(res_empty_custom.unwrap_err().contains("設定されていません"));
@@ -522,4 +542,3 @@ mod tests {
         assert!(res.unwrap_err().contains("見つかりません"));
     }
 }
-

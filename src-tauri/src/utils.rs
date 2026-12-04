@@ -9,6 +9,12 @@ pub fn is_markdown_extension(path: &Path) -> bool {
     }
 }
 
+/// 改行コード（CRLF / LF）と UTF-8 BOM を正規化する
+pub fn normalize_newlines_and_bom(s: &str) -> String {
+    let without_bom = s.strip_prefix('\u{feff}').unwrap_or(s);
+    without_bom.replace("\r\n", "\n")
+}
+
 /// UTF-8のパーセントエンコード（日本語等のマルチバイト文字含む）を正しくデコードする
 pub fn urlencoding_decode(s: &str) -> String {
     urlencoding::decode(s)
@@ -41,6 +47,60 @@ pub fn normalize_path(path: &Path) -> PathBuf {
         normalized.push(c);
     }
     normalized
+}
+
+/// file:// スキーム除去・URLデコード・絶対/相対パス解決を共通で行う
+pub fn resolve_local_path(
+    base_file_path: Option<&str>,
+    base_folder_path: Option<&str>,
+    raw_src: &str,
+) -> (String, PathBuf) {
+    // file:// スキームの除去
+    let clean_path = if let Some(stripped) = raw_src.strip_prefix("file:///") {
+        stripped
+    } else if let Some(stripped) = raw_src.strip_prefix("file://") {
+        stripped
+    } else {
+        raw_src
+    };
+
+    let decoded_path = urlencoding_decode(clean_path);
+
+    // Windowsドライブレター (例: C:\ や C:/) または完全な絶対パス判定
+    let is_absolute = {
+        let p = Path::new(&decoded_path);
+        let bytes = decoded_path.as_bytes();
+        p.is_absolute()
+            || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+    };
+
+    let clean_base_file = base_file_path.filter(|s| !s.trim().is_empty());
+    let clean_base_folder = base_folder_path.filter(|s| !s.trim().is_empty());
+
+    let candidate_path = if is_absolute {
+        normalize_path(Path::new(&decoded_path))
+    } else {
+        let is_root_slash = decoded_path.starts_with('/') || decoded_path.starts_with('\\');
+        let rel_trimmed = decoded_path.trim_start_matches(|c| c == '/' || c == '\\');
+
+        let base_dir = if is_root_slash {
+            clean_base_folder.map(PathBuf::from).or_else(|| {
+                clean_base_file.and_then(|fp| Path::new(fp).parent().map(|p| p.to_path_buf()))
+            })
+        } else {
+            clean_base_file
+                .and_then(|fp| Path::new(fp).parent().map(|p| p.to_path_buf()))
+                .or_else(|| clean_base_folder.map(PathBuf::from))
+        };
+
+        if let Some(base) = base_dir {
+            normalize_path(&base.join(rel_trimmed))
+        } else {
+            normalize_path(Path::new(rel_trimmed))
+        }
+    };
+
+    (decoded_path, candidate_path)
 }
 
 pub fn escape_html(s: &str) -> String {
@@ -84,5 +144,9 @@ mod tests {
         let decoded = urlencoding_decode(encoded);
         assert_eq!(decoded, "folder name/sub+dir/file-1.md");
     }
-}
 
+    #[test]
+    fn test_normalize_newlines_and_bom() {
+        assert_eq!(normalize_newlines_and_bom("\u{feff}a\r\nb"), "a\nb");
+    }
+}

@@ -16,25 +16,26 @@ interface UseActiveFileWatcherOptions {
  * 外部保存された際に自動リロード（ホットリフレッシュ）を行うカスタムフック
  */
 export function useActiveFileWatcher({ panes, reloadTabContent }: UseActiveFileWatcherOptions) {
-  // 各ペインで現在アクティブなファイル（表示中の各ペイン分）のみを抽出
-  const activeFilePaths = useMemo(() => {
-    const paths: string[] = [];
+  // 各ペインで現在アクティブな実ファイル（Diff仮想タブ除外）をキー文字列化して不要なIPCを防止
+  const activeFilePathsKey = useMemo(() => {
+    const paths = new Set<string>();
     for (const p of panes) {
       const tab = p.tabs.find((t) => t.id === p.activeTabId);
-      if (tab?.filePath) {
-        paths.push(tab.filePath);
+      if (tab && !tab.isDiff && !tab.isGitDiff && tab.filePath) {
+        paths.add(tab.filePath);
       }
     }
-    return Array.from(new Set(paths));
+    return Array.from(paths).sort().join('\0');
   }, [panes]);
 
   // Rust側の低リソース監視対象を同期
   useEffect(() => {
     if (!isTauri) return;
-    invoke('watch_active_files', { paths: activeFilePaths }).catch((err) => {
+    const paths = activeFilePathsKey ? activeFilePathsKey.split('\0') : [];
+    invoke('watch_active_files', { paths }).catch((err) => {
       console.error('アクティブファイルの監視更新に失敗しました:', err);
     });
-  }, [activeFilePaths]);
+  }, [activeFilePathsKey]);
 
   // ファイル変更通知（active-file-changed）を受信して自動リロード
   useEffect(() => {

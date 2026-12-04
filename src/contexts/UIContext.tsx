@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect } from 'react';
+import React, { createContext, useContext, useEffect, useMemo } from 'react';
 import { useSidebar } from '../hooks/useSidebar';
 import { useTheme } from '../hooks/useTheme';
 import { useFullscreen } from '../hooks/useFullscreen';
@@ -59,24 +59,66 @@ export function UIProvider({ children }: UIProviderProps) {
   const search = useSearch({ activePaneId });
   const quickOpen = useQuickOpen();
 
-  // フォルダオープン時にサイドバーを自動展開するハンドラを WorkspaceContext に登録
   useEffect(() => {
     registerOnFolderOpened(sidebar.openSidebar);
   }, [registerOnFolderOpened, sidebar.openSidebar]);
 
-  const value: UIContextValue = {
-    ...sidebar,
-    ...theme,
-    ...fullscreen,
-    ...search,
-    ...quickOpen,
-  };
-
-  return (
-    <UIContext.Provider value={value}>
-      {children}
-    </UIContext.Provider>
+  const value = useMemo<UIContextValue>(
+    () => ({
+      isSidebarOpen: sidebar.isSidebarOpen,
+      setIsSidebarOpen: sidebar.setIsSidebarOpen,
+      sidebarView: sidebar.sidebarView,
+      setSidebarView: sidebar.setSidebarView,
+      handleToggleExplorer: sidebar.handleToggleExplorer,
+      handleToggleToc: sidebar.handleToggleToc,
+      toggleSidebar: sidebar.toggleSidebar,
+      closeSidebar: sidebar.closeSidebar,
+      openSidebar: sidebar.openSidebar,
+      themeMode: theme.themeMode,
+      effectiveTheme: theme.effectiveTheme,
+      handleThemeChange: theme.handleThemeChange,
+      isSettingsOpen: theme.isSettingsOpen,
+      setIsSettingsOpen: theme.setIsSettingsOpen,
+      isFullscreen: fullscreen.isFullscreen,
+      toggleFullscreen: fullscreen.toggleFullscreen,
+      exitFullscreen: fullscreen.exitFullscreen,
+      searchPaneId: search.searchPaneId,
+      setSearchPaneId: search.setSearchPaneId,
+      handleOpenSearch: search.handleOpenSearch,
+      handleCloseSearch: search.handleCloseSearch,
+      isQuickOpenOpen: quickOpen.isQuickOpenOpen,
+      handleOpenQuickOpen: quickOpen.handleOpenQuickOpen,
+      handleCloseQuickOpen: quickOpen.handleCloseQuickOpen,
+    }),
+    [
+      sidebar.isSidebarOpen,
+      sidebar.setIsSidebarOpen,
+      sidebar.sidebarView,
+      sidebar.setSidebarView,
+      sidebar.handleToggleExplorer,
+      sidebar.handleToggleToc,
+      sidebar.toggleSidebar,
+      sidebar.closeSidebar,
+      sidebar.openSidebar,
+      theme.themeMode,
+      theme.effectiveTheme,
+      theme.handleThemeChange,
+      theme.isSettingsOpen,
+      theme.setIsSettingsOpen,
+      fullscreen.isFullscreen,
+      fullscreen.toggleFullscreen,
+      fullscreen.exitFullscreen,
+      search.searchPaneId,
+      search.setSearchPaneId,
+      search.handleOpenSearch,
+      search.handleCloseSearch,
+      quickOpen.isQuickOpenOpen,
+      quickOpen.handleOpenQuickOpen,
+      quickOpen.handleCloseQuickOpen,
+    ]
   );
+
+  return <UIContext.Provider value={value}>{children}</UIContext.Provider>;
 }
 
 export function useUIContext(): UIContextValue {

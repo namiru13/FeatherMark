@@ -3,8 +3,7 @@ use std::path::Path;
 use crate::models::QuickOpenFileItem;
 use crate::utils::is_markdown_extension;
 
-#[tauri::command]
-pub fn list_workspace_markdown_files(path: String) -> Result<Vec<QuickOpenFileItem>, String> {
+pub fn list_workspace_markdown_files_sync(path: String) -> Result<Vec<QuickOpenFileItem>, String> {
     let root = Path::new(&path);
     if !root.is_dir() {
         return Err("指定されたパスはディレクトリではありません".to_string());
@@ -31,10 +30,19 @@ pub fn list_workspace_markdown_files(path: String) -> Result<Vec<QuickOpenFileIt
                 continue;
             }
 
+            // シンボリックリンク循環による無限ループを防止
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+
             let entry_path = entry.path();
-            if entry_path.is_dir() {
+            if file_type.is_dir() {
                 stack.push(entry_path);
-            } else if is_markdown_extension(&entry_path) {
+            } else if file_type.is_file() && is_markdown_extension(&entry_path) {
                 let relative = entry_path
                     .strip_prefix(root)
                     .unwrap_or(&entry_path)
@@ -53,6 +61,13 @@ pub fn list_workspace_markdown_files(path: String) -> Result<Vec<QuickOpenFileIt
     // 相対パスのアルファベット順にソート
     result.sort_by(|a, b| a.relative_path.to_lowercase().cmp(&b.relative_path.to_lowercase()));
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn list_workspace_markdown_files(path: String) -> Result<Vec<QuickOpenFileItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_workspace_markdown_files_sync(path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -79,9 +94,8 @@ mod tests {
         fs::write(&f2, "# Child").unwrap();
         fs::write(&f3, "Text").unwrap();
 
-        let files = list_workspace_markdown_files(temp_dir.to_string_lossy().into_owned()).unwrap();
+        let files = list_workspace_markdown_files_sync(temp_dir.to_string_lossy().into_owned()).unwrap();
         assert_eq!(files.len(), 2);
-        // 相対パス順でソートされている
         assert_eq!(files[0].name, "root.md");
         assert_eq!(files[1].name, "child.markdown");
         assert_eq!(files[1].relative_path, "sub/child.markdown");
@@ -89,4 +103,3 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }
-

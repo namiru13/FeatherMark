@@ -12,6 +12,14 @@ function escapeHtml(str: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 const SVG_PURIFY_CONFIG = {
   USE_PROFILES: { html: true, svg: true, svgFilters: true },
   ADD_TAGS: ['style', 'foreignObject'],
@@ -20,42 +28,36 @@ const SVG_PURIFY_CONFIG = {
     'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray',
     'marker-start', 'marker-mid', 'marker-end', 'd', 'points', 'x', 'y', 'x1', 'y1',
     'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'text-anchor', 'dominant-baseline',
-    'font-size', 'font-family', 'font-weight', 'opacity', 'dx', 'dy', 'aria-roledescription'
+    'font-size', 'font-family', 'font-weight', 'opacity', 'dx', 'dy', 'aria-roledescription',
   ],
   HTML_INTEGRATION_POINTS: { foreignobject: true },
 };
 
 /**
  * 指定コンテナ内の Mermaid コードブロック（.code-block-mermaid または [data-lang="mermaid"]）を検出し、
- * プール型 iframe 経由で非同期レンダリング・ダイアグラム/コード切替UIをセットアップするフック。
+ * 非同期レンダリング・ダイアグラム/コード切替UIをセットアップするフック。
  */
 export function useMermaidRenderer(
   containerRef: React.RefObject<HTMLElement | null>,
-  _contentDep: unknown,
+  contentDep: unknown,
   effectiveTheme: 'light' | 'dark'
 ) {
   useEffect(() => {
-    // 過去のデバッグ用ログパネルが残っていれば除去
-    document.getElementById('global-mermaid-debug')?.remove();
-
     const container = containerRef.current;
     if (!container) return;
 
     let isMounted = true;
 
-    // 1. Mermaidブロックを抽出（クラス名、data属性、code要素のlanguageクラスを網羅的に検出）
     const blockSet = new Set<HTMLElement>();
 
-    // .code-block-mermaid または [data-lang="mermaid"] (大文字小文字不問)
     container
-      .querySelectorAll<HTMLElement>(
-        '.code-block-mermaid, [data-lang="mermaid" i]'
-      )
+      .querySelectorAll<HTMLElement>('.code-block-mermaid, [data-lang="mermaid" i]')
       .forEach((el) => blockSet.add(el));
 
-    // pre > code[class*="language-mermaid"] の親ブロックも網羅的に検出
     container
-      .querySelectorAll<HTMLElement>('pre > code[class*="language-mermaid"], pre > code[data-lang="mermaid" i]')
+      .querySelectorAll<HTMLElement>(
+        'pre > code[class*="language-mermaid"], pre > code[data-lang="mermaid" i]'
+      )
       .forEach((codeEl) => {
         const parentBlock =
           codeEl.closest<HTMLElement>('.code-block-container') ||
@@ -68,14 +70,12 @@ export function useMermaidRenderer(
       });
 
     const mermaidBlocks = Array.from(blockSet);
-
     if (mermaidBlocks.length === 0) {
       return;
     }
 
-    try {
-      mermaidBlocks.forEach((block) => {
-        // 構造化（未初期化の場合）
+    mermaidBlocks.forEach((block) => {
+      try {
         let diagramWrap = block.querySelector<HTMLElement>('.mermaid-diagram-wrap');
         let codeWrap = block.querySelector<HTMLElement>('.mermaid-code-wrap');
 
@@ -86,7 +86,6 @@ export function useMermaidRenderer(
             return;
           }
 
-          // 元コードを取得してブロックのデータ属性に保存
           const codeEl = pre.querySelector('code');
           const rawCode = (codeEl ? codeEl.textContent : pre.textContent) || '';
           block.dataset.mermaidCode = rawCode;
@@ -94,13 +93,11 @@ export function useMermaidRenderer(
           const diffMode = block.dataset.diffMode as DiffMode | undefined;
           const isDiff = Boolean(diffMode);
 
-          // ヘッダーUIの整備（トグルボタンの追加）
           if (header && !header.classList.contains('mermaid-header')) {
             header.classList.add('mermaid-header');
             const langSpan = header.querySelector('.code-block-lang');
             const copyBtn = header.querySelector('.code-block-copy-btn');
 
-            // ヘッダー左側（言語名 + トグル）
             const leftWrap = document.createElement('div');
             leftWrap.className = 'mermaid-header-left';
             if (langSpan) {
@@ -127,7 +124,6 @@ export function useMermaidRenderer(
             `;
             leftWrap.appendChild(toggleWrap);
 
-            // ヘッダー右側（コピーボタン）
             const rightWrap = document.createElement('div');
             rightWrap.className = 'mermaid-header-right';
             if (copyBtn) {
@@ -139,28 +135,29 @@ export function useMermaidRenderer(
             header.appendChild(rightWrap);
           }
 
-          // 本文コンテナの整備（ダイアグラム領域 + コード領域）
           diagramWrap = document.createElement('div');
           diagramWrap.className = 'mermaid-diagram-wrap';
 
           codeWrap = document.createElement('div');
           codeWrap.className = 'mermaid-code-wrap';
-          codeWrap.style.display = 'none'; // 初期状態は非表示（ダイアグラムを優先）
+          codeWrap.style.display = 'none';
 
-          // pre要素をcodeWrap内に移動
           block.insertBefore(diagramWrap, pre);
           block.insertBefore(codeWrap, pre);
           codeWrap.appendChild(pre);
         }
 
-        // レンダリング実行判定（テーマ変更時、または未レンダリング時）
         const baseRawCode = block.dataset.mermaidCode || '';
         const diffMode = block.dataset.diffMode as DiffMode | undefined;
 
         let codeToRender = baseRawCode;
         if (diffMode) {
-          const oldCode = block.dataset.mermaidOld ? decodeURIComponent(block.dataset.mermaidOld) : '';
-          const newCode = block.dataset.mermaidNew ? decodeURIComponent(block.dataset.mermaidNew) : '';
+          const oldCode = block.dataset.mermaidOld
+            ? safeDecodeURIComponent(block.dataset.mermaidOld)
+            : '';
+          const newCode = block.dataset.mermaidNew
+            ? safeDecodeURIComponent(block.dataset.mermaidNew)
+            : '';
           codeToRender = generateDiffMermaid({
             oldCode,
             newCode,
@@ -173,12 +170,13 @@ export function useMermaidRenderer(
           return;
         }
 
-        const renderedTheme = block.dataset.renderedTheme;
-        if (renderedTheme === effectiveTheme && block.dataset.renderedSuccess === 'true') {
+        if (
+          block.dataset.renderedTheme === effectiveTheme &&
+          block.dataset.renderedSuccess === 'true'
+        ) {
           return;
         }
 
-        // ローディング状態表示
         diagramWrap.innerHTML = `
           <div class="mermaid-loading">
             <div class="mermaid-spinner"></div>
@@ -186,7 +184,6 @@ export function useMermaidRenderer(
           </div>
         `;
 
-        // 非同期レンダリング
         mermaidPool
           .render(codeToRender, effectiveTheme)
           .then((svg) => {
@@ -211,12 +208,11 @@ export function useMermaidRenderer(
             block.dataset.renderedTheme = effectiveTheme;
             block.dataset.renderedSuccess = 'false';
           });
-      });
-    } catch (err) {
-      console.error('Failed to initialize Mermaid blocks:', err);
-    }
+      } catch (err) {
+        console.error('Failed to initialize Mermaid block:', err);
+      }
+    });
 
-    // 2. 表示切替トグル（ダイアグラム / コード）のクリックイベント処理
     const handleToggleClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
       const toggleBtn = target.closest<HTMLButtonElement>('.mermaid-toggle-btn');
@@ -225,7 +221,7 @@ export function useMermaidRenderer(
       const block = toggleBtn.closest<HTMLElement>('.code-block-mermaid, .code-block-container');
       if (!block) return;
 
-      const view = toggleBtn.dataset.view; // "diagram" | "code"
+      const view = toggleBtn.dataset.view;
       if (!view) return;
 
       const allBtns = block.querySelectorAll<HTMLButtonElement>('.mermaid-toggle-btn');
@@ -251,5 +247,5 @@ export function useMermaidRenderer(
       isMounted = false;
       container.removeEventListener('click', handleToggleClick);
     };
-  }); // 依存配列を削除し、毎回のレンダリング後に実行してDOMがReactによって上書きされた場合（再レンダリング時）に復旧できるようにする
+  }, [containerRef, contentDep, effectiveTheme]);
 }

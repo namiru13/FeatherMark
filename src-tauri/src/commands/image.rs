@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use crate::utils::{normalize_path, urlencoding_decode};
+use crate::utils::resolve_local_path;
 
 pub fn get_image_mime_type(path: &Path) -> &'static str {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -26,8 +26,7 @@ pub fn base64_encode(data: &[u8]) -> String {
     BASE64_STANDARD.encode(data)
 }
 
-#[tauri::command]
-pub fn read_image_data_url(
+pub fn read_image_data_url_sync(
     base_file_path: Option<String>,
     base_folder_path: Option<String>,
     src: String,
@@ -49,61 +48,19 @@ pub fn read_image_data_url(
     let path_without_hash = trimmed.split('#').next().unwrap_or(trimmed);
     let clean_src = path_without_hash.split('?').next().unwrap_or(path_without_hash);
 
-    // file:// スキームの除去
-    let raw_path = if let Some(stripped) = clean_src.strip_prefix("file:///") {
-        stripped
-    } else if let Some(stripped) = clean_src.strip_prefix("file://") {
-        stripped
-    } else {
-        clean_src
-    };
-
-    let decoded_path = urlencoding_decode(raw_path);
-
-    // 絶対パス判定 (Windows ドライブレター対応)
-    let is_absolute = {
-        let p = Path::new(&decoded_path);
-        let bytes = decoded_path.as_bytes();
-        p.is_absolute()
-            || (bytes.len() >= 2
-                && bytes[1] == b':'
-                && bytes[0].is_ascii_alphabetic())
-    };
+    let (decoded_path, candidate_path) = resolve_local_path(
+        base_file_path.as_deref(),
+        base_folder_path.as_deref(),
+        clean_src,
+    );
 
     let clean_base_file = base_file_path.filter(|s| !s.trim().is_empty());
     let clean_base_folder = base_folder_path.filter(|s| !s.trim().is_empty());
-
-    let candidate_path = if is_absolute {
-        normalize_path(Path::new(&decoded_path))
-    } else {
-        let is_root_slash = decoded_path.starts_with('/') || decoded_path.starts_with('\\');
-        let rel_trimmed = decoded_path.trim_start_matches(|c| c == '/' || c == '\\');
-
-        let base_dir = if is_root_slash {
-            clean_base_folder.as_ref().map(PathBuf::from).or_else(|| {
-                clean_base_file
-                    .as_ref()
-                    .and_then(|fp| Path::new(fp).parent().map(|p| p.to_path_buf()))
-            })
-        } else {
-            clean_base_file
-                .as_ref()
-                .and_then(|fp| Path::new(fp).parent().map(|p| p.to_path_buf()))
-                .or_else(|| clean_base_folder.as_ref().map(PathBuf::from))
-        };
-
-        if let Some(base) = base_dir {
-            normalize_path(&base.join(rel_trimmed))
-        } else {
-            normalize_path(Path::new(rel_trimmed))
-        }
-    };
 
     // 画像ファイルの解決（直接指定 -> フォールバック候補順に探索）
     let final_image_path = if candidate_path.exists() && candidate_path.is_file() {
         Some(candidate_path.clone())
     } else {
-        // Markdownファイルの親ディレクトリを基準にフォールバック探索
         let file_dir = clean_base_file
             .as_ref()
             .and_then(|fp| Path::new(fp).parent().map(|p| p.to_path_buf()))
@@ -162,6 +119,19 @@ pub fn read_image_data_url(
     Ok(format!("data:{};base64,{}", mime, encoded))
 }
 
+#[tauri::command]
+pub async fn read_image_data_url(
+    base_file_path: Option<String>,
+    base_folder_path: Option<String>,
+    src: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        read_image_data_url_sync(base_file_path, base_folder_path, src)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,7 +152,6 @@ mod tests {
         let md_file = temp_dir.join("doc.md");
         fs::write(&md_file, "# Test").unwrap();
 
-        // 1x1 透明PNGデータ
         let dummy_png = [
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
@@ -193,8 +162,7 @@ mod tests {
         let img_path = images_dir.join("sample.png");
         fs::write(&img_path, dummy_png).unwrap();
 
-        // 1. images/sample.png での直接探索
-        let res1 = read_image_data_url(
+        let res1 = read_image_data_url_sync(
             Some(md_file.to_string_lossy().into_owned()),
             None,
             "images/sample.png".to_string(),
@@ -202,8 +170,7 @@ mod tests {
         assert!(res1.is_ok());
         assert!(res1.unwrap().starts_with("data:image/png;base64,"));
 
-        // 2. sample.png のみ指定でも images/ 配下のフォールバックで発見できること
-        let res2 = read_image_data_url(
+        let res2 = read_image_data_url_sync(
             Some(md_file.to_string_lossy().into_owned()),
             None,
             "sample.png".to_string(),
@@ -211,7 +178,6 @@ mod tests {
         assert!(res2.is_ok());
         assert!(res2.unwrap().starts_with("data:image/png;base64,"));
 
-        // クリーンアップ
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -240,41 +206,28 @@ mod tests {
         let img_path = images_dir.join("sample.png");
         fs::write(&img_path, dummy_png).unwrap();
 
-        // 1. 絶対パス
         let abs_path = img_path.to_string_lossy().into_owned();
-        let res_abs = read_image_data_url(None, None, abs_path.clone());
+        let res_abs = read_image_data_url_sync(None, None, abs_path.clone());
         assert!(res_abs.is_ok(), "絶対パスでの読み込み失敗: {:?}", res_abs.err());
 
-        // 2. file:/// スキーム
         let file_url = format!("file:///{}", abs_path.replace('\\', "/"));
-        let res_file_url = read_image_data_url(None, None, file_url);
+        let res_file_url = read_image_data_url_sync(None, None, file_url);
         assert!(res_file_url.is_ok(), "file:/// での読み込み失敗: {:?}", res_file_url.err());
 
-        // 3. バックスラッシュ相対パス
-        let res_backslash = read_image_data_url(
+        let res_backslash = read_image_data_url_sync(
             Some(md_file.to_string_lossy().into_owned()),
             None,
             "images\\sample.png".to_string(),
         );
-        assert!(
-            res_backslash.is_ok(),
-            "バックスラッシュ相対パスでの読み込み失敗: {:?}",
-            res_backslash.err()
-        );
+        assert!(res_backslash.is_ok());
 
-        // 4. ./ 相対パス
-        let res_dot_slash = read_image_data_url(
+        let res_dot_slash = read_image_data_url_sync(
             Some(md_file.to_string_lossy().into_owned()),
             None,
             "./images/sample.png".to_string(),
         );
-        assert!(
-            res_dot_slash.is_ok(),
-            "./相対パスでの読み込み失敗: {:?}",
-            res_dot_slash.err()
-        );
+        assert!(res_dot_slash.is_ok());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }
-

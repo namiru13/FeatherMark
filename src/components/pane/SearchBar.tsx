@@ -4,6 +4,8 @@ interface SearchBarProps {
   containerRef: React.RefObject<HTMLDivElement | null>;
   isOpen: boolean;
   onClose: () => void;
+  /** タブ切替やリロード時に再検索するためのコンテンツ識別キー */
+  contentKey?: string;
 }
 
 function escapeRegExp(string: string): string {
@@ -14,6 +16,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   containerRef,
   isOpen,
   onClose,
+  contentKey,
 }) => {
   const [query, setQuery] = useState('');
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -62,7 +65,6 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     hasScrolledRef.current = true;
   }, []);
 
-  // 次の一致へ移動
   const handleNext = useCallback(() => {
     const total = matchesRef.current.length;
     if (total === 0) return;
@@ -74,7 +76,6 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     }
   }, [currentIndex, focusMatch]);
 
-  // 前の一致へ移動
   const handlePrev = useCallback(() => {
     const total = matchesRef.current.length;
     if (total === 0) return;
@@ -100,7 +101,11 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           const parent = node.parentElement;
           if (!parent) return NodeFilter.FILTER_REJECT;
           const tag = parent.tagName.toLowerCase();
-          if (tag === 'script' || tag === 'style' || tag === 'mark') {
+          if (tag === 'script' || tag === 'style' || tag === 'mark' || tag === 'button') {
+            return NodeFilter.FILTER_REJECT;
+          }
+          // コードブロックのコピーボタンやMermaidヘッダーUIテキストを除外
+          if (parent.closest('.code-block-header, .code-copy-btn, .mermaid-view-toggle')) {
             return NodeFilter.FILTER_REJECT;
           }
           return NodeFilter.FILTER_ACCEPT;
@@ -166,14 +171,12 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     [clearHighlights, containerRef]
   );
 
-  // 入力変更ハンドラ
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
     setQuery(val);
     performSearch(val);
   };
 
-  // キーボードイベントハンドラ
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -182,7 +185,6 @@ export const SearchBar: React.FC<SearchBarProps> = ({
       return;
     }
 
-    // IME変換確定のEnterの場合は移動しないようにする
     if (e.nativeEvent.isComposing || isComposingRef.current || e.keyCode === 229) {
       return;
     }
@@ -202,7 +204,6 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     onClose();
   }, [clearHighlights, onClose]);
 
-  // 開いた際に入力フィールドへフォーカス
   useEffect(() => {
     if (isOpen) {
       const timer = setTimeout(() => {
@@ -220,7 +221,19 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     }
   }, [isOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // アンマウント時のクリーンアップ
+  // タブ切替やリロードで表示内容が変わったら描画フレーム後に自動で再検索
+  useEffect(() => {
+    if (!isOpen) return;
+    const rafId = requestAnimationFrame(() => {
+      if (query.trim()) {
+        performSearch(query);
+      } else {
+        clearHighlights();
+      }
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [contentKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     return () => {
       clearHighlights();
@@ -233,7 +246,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     <div className="search-bar-floating" role="search">
       <div className="search-bar-input-wrap">
         <svg className="search-bar-icon" width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-          <path fillRule="evenodd" d="M11.5 7a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0zm-.82 4.74a6 6 0 1 1 1.06-1.06l3.04 3.04a.75.75 0 1 1-1.06 1.06l-3.04-3.04z"/>
+          <path fillRule="evenodd" d="M11.5 7a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0zm-.82 4.74a6 6 0 1 1 1.06-1.06l3.04 3.04a.75.75 0 1 1-1.06 1.06l-3.04-3.04z" />
         </svg>
         <input
           ref={inputRef}
@@ -266,7 +279,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           disabled={totalMatches === 0}
         >
           <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-            <path fillRule="evenodd" d="M3.22 9.78a.75.75 0 0 1 0-1.06l4.25-4.25a.75.75 0 0 1 1.06 0l4.25 4.25a.75.75 0 0 1-1.06 1.06L8 6.06 4.28 9.78a.75.75 0 0 1-1.06 0z"/>
+            <path fillRule="evenodd" d="M3.22 9.78a.75.75 0 0 1 0-1.06l4.25-4.25a.75.75 0 0 1 1.06 0l4.25 4.25a.75.75 0 0 1-1.06 1.06L8 6.06 4.28 9.78a.75.75 0 0 1-1.06 0z" />
           </svg>
         </button>
         <button
@@ -278,7 +291,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           disabled={totalMatches === 0}
         >
           <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-            <path fillRule="evenodd" d="M12.78 6.22a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L3.22 7.28a.75.75 0 0 1 1.06-1.06L8 9.94l3.72-3.72a.75.75 0 0 1 1.06 0z"/>
+            <path fillRule="evenodd" d="M12.78 6.22a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L3.22 7.28a.75.75 0 0 1 1.06-1.06L8 9.94l3.72-3.72a.75.75 0 0 1 1.06 0z" />
           </svg>
         </button>
         <button
@@ -289,7 +302,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           onClick={handleClose}
         >
           <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-            <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z"/>
+            <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z" />
           </svg>
         </button>
       </div>

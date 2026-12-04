@@ -33,7 +33,6 @@ import { extractMarkdownPathFromArgs } from './utils/path';
 function AppContent() {
   const [error, setError] = useState('');
 
-  // --- 各 Context から状態と操作関数を取得 ---
   const {
     folderPath,
     folderName,
@@ -88,7 +87,6 @@ function AppContent() {
     handleCloseQuickOpen,
   } = useUIContext();
 
-  // --- セッション保存・復元 ---
   const {
     restoreSessionOnStartup,
     handleRestoreSessionSettingChange,
@@ -108,12 +106,10 @@ function AppContent() {
     onError: setError,
   });
 
-  // ワークスペースエラー通知ハンドラを登録
   useEffect(() => {
     registerOnError(setError);
   }, [registerOnError]);
 
-  // --- 最近開いた項目履歴 ---
   const {
     recentItems,
     addRecentItem,
@@ -127,10 +123,8 @@ function AppContent() {
     });
   }, [registerOnFolderLoaded, addRecentItem]);
 
-  // --- カスタム外部エディタ設定 ---
   const { customApps, handleCustomAppsChange } = useCustomApps();
 
-  // --- 差分比較モーダル状態 ---
   const {
     isDiffModalOpen,
     diffModalInitialPath,
@@ -148,19 +142,16 @@ function AppContent() {
     onError: setError,
   });
 
-  // --- アクティブファイル監視（ホットリフレッシュ） ---
   useActiveFileWatcher({
     panes,
     reloadTabContent,
   });
 
-  // --- 目次（TOC）抽出 & スクロール連動 ---
   const { tocItems, activeHeadingId, handleSelectHeading } = useToc({
     activeContent: activeTab?.content,
     activePaneId,
   });
 
-  // --- 印刷 / PDFエクスポート ---
   const handlePrintDocument = useCallback(() => {
     if (!activeTab) return;
     setTimeout(() => {
@@ -168,7 +159,6 @@ function AppContent() {
     }, 50);
   }, [activeTab]);
 
-  // --- コンテキストメニュー管理 ---
   const {
     contextMenu,
     closeContextMenu,
@@ -188,14 +178,12 @@ function AppContent() {
     onError: setError,
   });
 
-  // --- ウィンドウタイトルの更新 ---
   useWindowTitle({
     activeTab,
     folderName,
     folderPath,
   });
 
-  // --- ファイル操作 & ナビゲーション ---
   const handleSelectFileRef = useRef<
     (
       path: string,
@@ -251,12 +239,10 @@ function AppContent() {
     onAddRecentItem: addRecentItem,
   });
 
-  // Proxy ref を実際のハンドラと接続
   useEffect(() => {
     handleSelectFileRef.current = handleSelectFile;
   }, [handleSelectFile]);
 
-  // 最近開いた項目から選択時のハンドラ
   const handleSelectRecent = useCallback(
     async (item: RecentItem) => {
       if (item.isDir) {
@@ -271,36 +257,45 @@ function AppContent() {
     [handleSelectFile, loadDirectory, setFolderName, setFolderPath, setIsSidebarOpen]
   );
 
-  // --- 初期起動時のセッション復元 & CLI引数（ファイルダブルクリック等）の処理 ---
+  // 初期起動時のセッション復元 & CLI引数処理（設定変更時の再実行およびStrictModeでのCLI欠落を防止）
+  const hasInitializedRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const restoreSessionRef = useRef(restoreSession);
   useEffect(() => {
-    let isMounted = true;
-
-    const initApp = async () => {
-      let cliFilePath: string | null = null;
-      try {
-        const args = await invoke<string[]>('get_cli_args');
-        cliFilePath = extractMarkdownPathFromArgs(args);
-      } catch (e) {
-        console.warn('Failed to get CLI args:', e);
-      }
-
-      // セッション復元を実行
-      await restoreSession();
-
-      // 起動引数にファイルが指定されていた場合、そのファイルを開いてアクティブにする
-      if (cliFilePath && isMounted) {
-        await handleSelectFileRef.current(cliFilePath, null, undefined, true);
-      }
-    };
-
-    initApp();
-
-    return () => {
-      isMounted = false;
-    };
+    restoreSessionRef.current = restoreSession;
   }, [restoreSession]);
 
-  // --- 既に起動している状態で別のファイルがダブルクリックされた際のシングルインスタンスイベント受信 ---
+  useEffect(() => {
+    isMountedRef.current = true;
+
+    if (!hasInitializedRef.current) {
+      hasInitializedRef.current = true;
+
+      const initApp = async () => {
+        let cliFilePath: string | null = null;
+        try {
+          const args = await invoke<string[]>('get_cli_args');
+          cliFilePath = extractMarkdownPathFromArgs(args);
+        } catch (e) {
+          console.warn('Failed to get CLI args:', e);
+        }
+
+        await restoreSessionRef.current();
+
+        if (cliFilePath && isMountedRef.current) {
+          await handleSelectFileRef.current(cliFilePath, null, undefined, true);
+        }
+      };
+
+      void initApp();
+    }
+
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // シングルインスタンスイベント受信
   useEffect(() => {
     let unlisten: (() => void) | undefined;
 
@@ -324,7 +319,6 @@ function AppContent() {
     };
   }, []);
 
-  // --- キーボードショートカットの一元管理 ---
   const shortcutActions = useMemo(
     () => ({
       closeActiveTab,
@@ -370,6 +364,7 @@ function AppContent() {
     isSettingsOpen,
     isSearchOpen: Boolean(searchPaneId),
     isQuickOpenOpen,
+    isOtherModalOpen: isDiffModalOpen || isGitCommitModalOpen || contextMenu.isOpen,
   });
 
   return (
@@ -381,17 +376,14 @@ function AppContent() {
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      {/* ツールバー */}
       <Toolbar
         onOpenFile={handleOpenFile}
         onOpenDiff={handleOpenDiffModal}
         onPrint={handlePrintDocument}
       />
 
-      {/* エラーバー */}
       <ErrorBanner error={error} onClose={() => setError('')} />
 
-      {/* メインレイアウト */}
       <div className="main-layout">
         {isSidebarOpen && (
           <Sidebar
@@ -425,7 +417,6 @@ function AppContent() {
         </main>
       </div>
 
-      {/* 設定モーダル */}
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
@@ -439,7 +430,6 @@ function AppContent() {
         onCustomAppsChange={handleCustomAppsChange}
       />
 
-      {/* クイックオープンモーダル (Ctrl+P) */}
       {isQuickOpenOpen && (
         <QuickOpenModal
           isOpen={isQuickOpenOpen}
@@ -451,7 +441,6 @@ function AppContent() {
         />
       )}
 
-      {/* Diff選択パレットモーダル */}
       {isDiffModalOpen && (
         <DiffSelectModal
           isOpen={isDiffModalOpen}
@@ -467,7 +456,6 @@ function AppContent() {
         />
       )}
 
-      {/* Git過去コミット選択モーダル */}
       {isGitCommitModalOpen && gitCommitModalFilePath && (
         <GitCommitSelectModal
           isOpen={isGitCommitModalOpen}
@@ -477,10 +465,7 @@ function AppContent() {
         />
       )}
 
-      {/* グローバル右クリックコンテキストメニュー */}
       <ContextMenu state={contextMenu} onClose={closeContextMenu} />
-
-      {/* ドラッグオーバーレイ */}
       <DragOverlay isDragging={isDragging} />
     </div>
   );

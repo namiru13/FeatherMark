@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::Emitter;
 use crate::utils::{normalize_path, paths_match};
 use crate::watcher::{FileWatcherState, WatcherContext};
+
+const DEBOUNCE_MS: u64 = 150;
 
 #[tauri::command]
 pub fn watch_active_files(
@@ -34,10 +36,12 @@ pub fn watch_active_files(
 
     if ctx_lock.is_none() {
         let active_paths_arc = Arc::new(Mutex::new(new_active_paths.clone()));
-        let last_emitted_arc = Arc::new(Mutex::new(HashMap::new()));
+        // トレーリングデバウンス用: パスごとの最終更新検知時刻を保持し、静穏期間後にイベント発行
+        let pending_events: Arc<Mutex<HashMap<PathBuf, Instant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
         let active_paths_cb = active_paths_arc.clone();
-        let last_emitted_cb = last_emitted_arc.clone();
+        let pending_cb = pending_events.clone();
         let app_handle = app.clone();
 
         let mut watcher = RecommendedWatcher::new(
@@ -49,27 +53,82 @@ pub fn watch_active_files(
                                 Ok(t) => t.clone(),
                                 Err(_) => return,
                             };
-                            let mut last_emit = match last_emitted_cb.lock() {
-                                Ok(l) => l,
-                                Err(_) => return,
-                            };
-                            let now = Instant::now();
 
-                            for event_path in &event.paths {
-                                let norm_event_path = normalize_path(event_path);
-                                for target in &targets {
-                                    if paths_match(target, &norm_event_path) {
-                                        let should_emit = match last_emit.get(target) {
-                                            Some(&prev) => now.duration_since(prev) > std::time::Duration::from_millis(150),
-                                            None => true,
-                                        };
-                                        if should_emit {
-                                            last_emit.insert(target.clone(), now);
-                                            let target_str = target.to_string_lossy().to_string();
-                                            let _ = app_handle.emit("active-file-changed", target_str);
+                            let now = Instant::now();
+                            let mut newly_scheduled: Vec<PathBuf> = Vec::new();
+
+                            {
+                                let mut pending = match pending_cb.lock() {
+                                    Ok(p) => p,
+                                    Err(_) => return,
+                                };
+
+                                for event_path in &event.paths {
+                                    let norm_event_path = normalize_path(event_path);
+                                    for target in &targets {
+                                        if paths_match(target, &norm_event_path) {
+                                            let already_pending = pending.contains_key(target);
+                                            pending.insert(target.clone(), now);
+                                            if !already_pending {
+                                                newly_scheduled.push(target.clone());
+                                            }
                                         }
                                     }
                                 }
+                            }
+
+                            // 新規にスケジュールされたパスごとにトレーリングデバウンス待機スレッドを起動
+                            for target in newly_scheduled {
+                                let pending_worker = pending_cb.clone();
+                                let active_worker = active_paths_cb.clone();
+                                let app_worker = app_handle.clone();
+                                std::thread::spawn(move || {
+                                    let debounce = Duration::from_millis(DEBOUNCE_MS);
+                                    let mut wait_duration = debounce;
+                                    loop {
+                                        std::thread::sleep(wait_duration);
+                                        let next_wait = {
+                                            let mut pending = match pending_worker.lock() {
+                                                Ok(p) => p,
+                                                Err(_) => return,
+                                            };
+                                            match pending.get(&target) {
+                                                Some(&last_seen) => {
+                                                    let elapsed = last_seen.elapsed();
+                                                    if elapsed >= debounce {
+                                                        pending.remove(&target);
+                                                        None
+                                                    } else {
+                                                        Some(
+                                                            debounce
+                                                                .saturating_sub(elapsed)
+                                                                .max(Duration::from_millis(1)),
+                                                        )
+                                                    }
+                                                }
+                                                None => return,
+                                            }
+                                        };
+                                        match next_wait {
+                                            None => {
+                                                let still_active = active_worker
+                                                    .lock()
+                                                    .map(|s| s.contains(&target))
+                                                    .unwrap_or(false);
+                                                if still_active {
+                                                    let target_str =
+                                                        target.to_string_lossy().to_string();
+                                                    let _ = app_worker
+                                                        .emit("active-file-changed", target_str);
+                                                }
+                                                return;
+                                            }
+                                            Some(remaining) => {
+                                                wait_duration = remaining;
+                                            }
+                                        }
+                                    }
+                                });
                             }
                         }
                         _ => {}

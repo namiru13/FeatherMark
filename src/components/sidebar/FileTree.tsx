@@ -1,6 +1,7 @@
 import React, { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { FileEntry } from '../../types';
+import { normalizePath } from '../../utils/path';
 import {
   ChevronRightIcon,
   ChevronDownIcon,
@@ -60,14 +61,12 @@ export const FileTreeItem: React.FC<FileTreeItemProps> = ({
     }
   };
 
-  // マウス中ボタン（ホイールクリック）による自動スクロール等の抑制
   const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button === 1) {
       e.preventDefault();
     }
   };
 
-  // マウスホイールクリック（中ボタン）で強制的に新規タブで開く
   const handleAuxClick = (e: React.MouseEvent) => {
     if (e.button === 1) {
       e.preventDefault();
@@ -78,7 +77,9 @@ export const FileTreeItem: React.FC<FileTreeItemProps> = ({
     }
   };
 
-  const isSelected = selectedPath === entry.path;
+  const isSelected = Boolean(
+    selectedPath && normalizePath(selectedPath) === normalizePath(entry.path)
+  );
   const paddingLeft = 12 + depth * 16;
 
   return (

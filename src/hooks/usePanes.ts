@@ -9,23 +9,17 @@ import { MIN_PANE_WIDTH } from '../constants/layout';
 /** 閉じたタブの履歴保持上限 */
 const MAX_CLOSED_TABS_HISTORY = 10;
 
-/** 
+/**
  * 閉じたタブの復元用メタデータ
- * content（パース済みHTML）やdiffResult等の巨大データを除外してメモリ消費を極力抑える
+ * content（パース済みHTML）等の巨大データを除外してメモリ消費を極力抑える
  */
 export interface ClosedTabMetadata {
   filePath: string;
   fileName: string;
   scrollTop?: number;
   isStandalone?: boolean;
-  isDiff?: boolean;
-  isGitDiff?: boolean;
-  gitRevision?: string;
-  gitFilePath?: string;
-  diffViewMode?: TabItem['diffViewMode'];
 }
 
-/** 閉じたタブの履歴エントリ */
 interface ClosedTabEntry {
   metadata: ClosedTabMetadata;
   paneId: string;
@@ -36,7 +30,6 @@ export function usePanes() {
   const [activePaneId, setActivePaneId] = useState<string>('pane-1');
   const [closedTabsHistory, setClosedTabsHistory] = useState<ClosedTabEntry[]>([]);
 
-  // ペインコンテナのDOM参照と実効幅の監視
   const panesContainerRef = useRef<HTMLElement | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(0);
 
@@ -74,17 +67,15 @@ export function usePanes() {
     };
   }, []);
 
-  // 画面幅（コンテナ幅）に基づいてこれ以上分割可能か判定
   const canSplit = useMemo(() => {
     const effectiveWidth =
       containerWidth > 0 ? containerWidth : typeof window !== 'undefined' ? window.innerWidth : 1200;
     return (panes.length + 1) * MIN_PANE_WIDTH <= effectiveWidth;
   }, [containerWidth, panes.length]);
 
-  // ペインのファイルが0になったらペインを閉じるかの設定
   const [autoCloseEmptyPane, setAutoCloseEmptyPane] = useState<boolean>(() => {
     const saved = localStorage.getItem('markdown_auto_close_empty_pane');
-    return saved === 'true'; // デフォルトはfalse。保存されていればそれに従う
+    return saved === 'true';
   });
 
   const handleAutoCloseEmptyPaneChange = useCallback((value: boolean) => {
@@ -92,7 +83,6 @@ export function usePanes() {
     localStorage.setItem('markdown_auto_close_empty_pane', String(value));
   }, []);
 
-  // ペインにタブを追加
   const addTabToPane = useCallback((paneId: string, tab: TabItem) => {
     setPanes((prev) =>
       prev.map((pane) => {
@@ -108,7 +98,6 @@ export function usePanes() {
     );
   }, []);
 
-  // タブ選択
   const handleSelectTab = useCallback((paneId: string, tabId: string) => {
     setPanes((prev) =>
       prev.map((pane) => {
@@ -121,22 +110,17 @@ export function usePanes() {
     setActivePaneId(paneId);
   }, []);
 
-  // ペインを閉じる
+  // ペインを閉じる（updater内での別setState呼び出しを回避）
   const handleClosePane = useCallback(
     (paneId: string) => {
-      setPanes((prev) => {
-        if (prev.length <= 1) return prev; // 最後の1ペインは閉じない
-        const remaining = prev.filter((p) => p.id !== paneId);
-        setActivePaneId((currentActive) => {
-          if (currentActive === paneId) {
-            return remaining.length > 0 ? remaining[remaining.length - 1].id : currentActive;
-          }
-          return currentActive;
-        });
-        return remaining;
-      });
+      if (panes.length <= 1) return;
+      const remaining = panes.filter((p) => p.id !== paneId);
+      setPanes(remaining);
+      if (activePaneId === paneId && remaining.length > 0) {
+        setActivePaneId(remaining[remaining.length - 1].id);
+      }
     },
-    []
+    [panes, activePaneId]
   );
 
   // タブを閉じる
@@ -145,19 +129,14 @@ export function usePanes() {
       const currentPane = panes.find((p) => p.id === paneId);
       if (!currentPane) return;
 
-      // 閉じるタブを履歴に保存（復元用: content等の巨大データは持たずメタデータのみ保存してメモリ解放）
+      // 閉じるタブを履歴に保存（Diff仮想タブはオンデマンド復元不可のため除外）
       const closingTab = currentPane.tabs.find((t) => t.id === tabId);
-      if (closingTab) {
+      if (closingTab && !closingTab.isDiff && !closingTab.isGitDiff && closingTab.filePath) {
         const metadata: ClosedTabMetadata = {
           filePath: closingTab.filePath,
           fileName: closingTab.fileName,
           scrollTop: closingTab.scrollTop,
           isStandalone: closingTab.isStandalone,
-          isDiff: closingTab.isDiff,
-          isGitDiff: closingTab.isGitDiff,
-          gitRevision: closingTab.gitRevision,
-          gitFilePath: closingTab.gitFilePath,
-          diffViewMode: closingTab.diffViewMode,
         };
         setClosedTabsHistory((prev) => {
           const newHistory = [{ metadata, paneId }, ...prev];
@@ -175,8 +154,9 @@ export function usePanes() {
       setPanes((prev) =>
         prev.map((pane) => {
           if (pane.id === paneId) {
+            const filtered = pane.tabs.filter((t) => t.id !== tabId);
             const newActiveTabId = getNextActiveTabId(pane.tabs, tabId, pane.activeTabId);
-            return { ...pane, tabs: newTabs, activeTabId: newActiveTabId };
+            return { ...pane, tabs: filtered, activeTabId: newActiveTabId };
           }
           return pane;
         })
@@ -185,7 +165,6 @@ export function usePanes() {
     [panes, autoCloseEmptyPane, handleClosePane]
   );
 
-  // 他のタブをすべて閉じる
   const handleCloseOtherTabs = useCallback((paneId: string, tabId: string) => {
     setPanes((prev) =>
       prev.map((pane) => {
@@ -202,7 +181,6 @@ export function usePanes() {
     );
   }, []);
 
-  // 右側のタブを閉じる
   const handleCloseTabsToRight = useCallback((paneId: string, tabId: string) => {
     setPanes((prev) =>
       prev.map((pane) => {
@@ -225,10 +203,8 @@ export function usePanes() {
     );
   }, []);
 
-  // ペインを右に分割
   const handleSplitPane = useCallback(
     (paneId: string) => {
-      // 画面幅に基づく最小ペイン幅チェック（安全ガード）
       const effectiveWidth =
         containerWidth > 0 ? containerWidth : typeof window !== 'undefined' ? window.innerWidth : 1200;
       if ((panes.length + 1) * MIN_PANE_WIDTH > effectiveWidth) return;
@@ -237,7 +213,6 @@ export function usePanes() {
       if (!currentPane) return;
 
       const newPaneId = `pane-${generateId()}`;
-      // 現在のペインのアクティブタブをコピーして新しいペインを作成
       const activeTab = currentPane.tabs.find((t) => t.id === currentPane.activeTabId);
       const newTabs: TabItem[] = [];
       let newActiveTabId: string | null = null;
@@ -261,10 +236,8 @@ export function usePanes() {
     [panes, containerWidth]
   );
 
-  // ペイン間でタブを移動（ゼロコピー: 既存TabItemオブジェクトの参照をそのまま移送し、追加メモリ確保や再パースを回避）
   const handleMoveTab = useCallback(
     (sourcePaneId: string, tabId: string, targetPaneId: string, targetIndex?: number) => {
-      // 同一ペイン内の並び替え処理
       if (sourcePaneId === targetPaneId) {
         if (targetIndex === undefined) return;
         setPanes((prev) =>
@@ -290,14 +263,14 @@ export function usePanes() {
 
       const sourceNewTabs = sourcePane!.tabs.filter((t) => t.id !== tabId);
 
-      // 移動元ペインが空になり、かつ autoCloseEmptyPane が true の場合
       if (sourceNewTabs.length === 0 && panes.length >= 2 && autoCloseEmptyPane) {
         setPanes((prev) => {
           let newPanes = prev.filter((p) => p.id !== sourcePaneId);
           newPanes = newPanes.map((p) => {
             if (p.id === targetPaneId) {
               const newTabs = [...p.tabs];
-              const insertIdx = targetIndex !== undefined ? Math.max(0, Math.min(targetIndex, newTabs.length)) : newTabs.length;
+              const insertIdx =
+                targetIndex !== undefined ? Math.max(0, Math.min(targetIndex, newTabs.length)) : newTabs.length;
               newTabs.splice(insertIdx, 0, tabToMove);
               return {
                 ...p,
@@ -314,10 +287,7 @@ export function usePanes() {
       }
 
       setPanes((prev) => {
-        let newPanes = [...prev];
-
-        // 移動元から除外
-        newPanes = newPanes.map((p) => {
+        let newPanes = prev.map((p) => {
           if (p.id === sourcePaneId) {
             const newTabs = p.tabs.filter((t) => t.id !== tabId);
             const newActiveTabId = getNextActiveTabId(p.tabs, tabId, p.activeTabId);
@@ -326,11 +296,11 @@ export function usePanes() {
           return p;
         });
 
-        // 移動先に追加
         newPanes = newPanes.map((p) => {
           if (p.id === targetPaneId) {
             const newTabs = [...p.tabs];
-            const insertIdx = targetIndex !== undefined ? Math.max(0, Math.min(targetIndex, newTabs.length)) : newTabs.length;
+            const insertIdx =
+              targetIndex !== undefined ? Math.max(0, Math.min(targetIndex, newTabs.length)) : newTabs.length;
             newTabs.splice(insertIdx, 0, tabToMove);
             return {
               ...p,
@@ -348,7 +318,6 @@ export function usePanes() {
     [panes, autoCloseEmptyPane]
   );
 
-  /** 指定したタブを移動させ、指定ペインの右側に新しいペインを作成して配置 */
   const splitPaneWithTab = useCallback(
     (sourcePaneId: string, tabId: string, afterPaneId: string) => {
       const effectiveWidth =
@@ -365,7 +334,6 @@ export function usePanes() {
 
       const sourceRemainingTabs = sourcePane!.tabs.filter((t) => t.id !== tabId);
 
-      // 移動元ペインが空になり、かつ autoCloseEmptyPane が true の場合
       if (sourceRemainingTabs.length === 0 && panes.length >= 2 && autoCloseEmptyPane) {
         setPanes((prev) => {
           const filtered = prev.filter((p) => p.id !== sourcePaneId);
@@ -383,10 +351,11 @@ export function usePanes() {
       }
 
       setPanes((prev) => {
-        const nextActiveInSource = getNextActiveTabId(sourcePane!.tabs, tabId, sourcePane!.activeTabId);
         const updated = prev.map((p) => {
           if (p.id === sourcePaneId) {
-            return { ...p, tabs: sourceRemainingTabs, activeTabId: nextActiveInSource };
+            const remaining = p.tabs.filter((t) => t.id !== tabId);
+            const nextActiveInSource = getNextActiveTabId(p.tabs, tabId, p.activeTabId);
+            return { ...p, tabs: remaining, activeTabId: nextActiveInSource };
           }
           return p;
         });
@@ -404,11 +373,6 @@ export function usePanes() {
     [panes, containerWidth, autoCloseEmptyPane]
   );
 
-  /** 
-   * アクティブタブを隣のペインへ移動（ショートカットキー用）
-   * - 'right': 右ペインへ移動。右ペインがなく画面幅が許せば右に新規ペインを作成して移動
-   * - 'left': 左ペインへ移動
-   */
   const moveActiveTabToPane = useCallback(
     (direction: 'left' | 'right') => {
       const currentPaneIndex = panes.findIndex((p) => p.id === activePaneId);
@@ -420,16 +384,13 @@ export function usePanes() {
 
       if (direction === 'right') {
         if (currentPaneIndex < panes.length - 1) {
-          // 右隣のペインへ移動
           const targetPaneId = panes[currentPaneIndex + 1].id;
           handleMoveTab(activePaneId, activeTabId, targetPaneId);
         } else if (canSplit) {
-          // 右側にペインがなく、かつ画面幅が許せば右に新規ペインを作成して移動
           splitPaneWithTab(activePaneId, activeTabId, activePaneId);
         }
       } else if (direction === 'left') {
         if (currentPaneIndex > 0) {
-          // 左隣のペインへ移動
           const targetPaneId = panes[currentPaneIndex - 1].id;
           handleMoveTab(activePaneId, activeTabId, targetPaneId);
         }
@@ -438,9 +399,6 @@ export function usePanes() {
     [panes, activePaneId, canSplit, handleMoveTab, splitPaneWithTab]
   );
 
-  // --- タブナビゲーション用ヘルパー ---
-
-  /** アクティブペインの次のタブに切り替え */
   const goToNextTab = useCallback(() => {
     const pane = panes.find((p) => p.id === activePaneId);
     if (!pane || pane.tabs.length <= 1) return;
@@ -449,7 +407,6 @@ export function usePanes() {
     handleSelectTab(activePaneId, pane.tabs[nextIndex].id);
   }, [panes, activePaneId, handleSelectTab]);
 
-  /** アクティブペインの前のタブに切り替え */
   const goToPrevTab = useCallback(() => {
     const pane = panes.find((p) => p.id === activePaneId);
     if (!pane || pane.tabs.length <= 1) return;
@@ -458,7 +415,6 @@ export function usePanes() {
     handleSelectTab(activePaneId, pane.tabs[prevIndex].id);
   }, [panes, activePaneId, handleSelectTab]);
 
-  /** アクティブペインのN番目のタブに切り替え（1始まり、9は最後のタブ） */
   const goToNthTab = useCallback(
     (n: number) => {
       const pane = panes.find((p) => p.id === activePaneId);
@@ -471,7 +427,6 @@ export function usePanes() {
     [panes, activePaneId, handleSelectTab]
   );
 
-  /** アクティブペインのアクティブタブを閉じる */
   const closeActiveTab = useCallback(() => {
     const pane = panes.find((p) => p.id === activePaneId);
     if (!pane || !pane.activeTabId) return;
@@ -484,22 +439,20 @@ export function usePanes() {
     const [lastClosed, ...rest] = closedTabsHistory;
     setClosedTabsHistory(rest);
 
-    // 復元先のペインが存在するか確認。なければアクティブペインに復元
     const targetPaneId = panes.find((p) => p.id === lastClosed.paneId)
       ? lastClosed.paneId
       : activePaneId;
 
     const meta = lastClosed.metadata;
-    let content = '';
+    if (!meta.filePath) return;
 
-    // Diff仮想タブでない場合はオンデマンドでバックエンドから読み込み
-    if (!meta.isDiff && !meta.isGitDiff && meta.filePath) {
-      try {
-        const [, text] = await invoke<[string, string]>('read_md_file', { path: meta.filePath });
-        content = text;
-      } catch (err) {
-        console.error('閉じたタブのファイル再読込に失敗しました:', err);
-      }
+    let content = '';
+    try {
+      const [, text] = await invoke<[string, string]>('read_md_file', { path: meta.filePath });
+      content = text;
+    } catch (err) {
+      console.error('閉じたタブのファイル再読込に失敗しました:', err);
+      return;
     }
 
     const restoredTab: TabItem = {
@@ -509,24 +462,34 @@ export function usePanes() {
       content,
       scrollTop: meta.scrollTop,
       isStandalone: meta.isStandalone,
-      isDiff: meta.isDiff,
-      isGitDiff: meta.isGitDiff,
-      gitRevision: meta.gitRevision,
-      gitFilePath: meta.gitFilePath,
-      diffViewMode: meta.diffViewMode,
     };
 
     addTabToPane(targetPaneId, restoredTab);
     setActivePaneId(targetPaneId);
   }, [closedTabsHistory, panes, activePaneId, addTabToPane]);
 
-  // ファイルパスに一致するタブの内容を更新（ホットリフレッシュ用）
+  // タブのスクロール位置を保存（セッション復元用）
+  const updateTabScrollTop = useCallback((paneId: string, tabId: string, scrollTop: number) => {
+    setPanes((prev) =>
+      prev.map((pane) => {
+        if (pane.id !== paneId) return pane;
+        const target = pane.tabs.find((t) => t.id === tabId);
+        if (!target || target.scrollTop === scrollTop) return pane;
+        return {
+          ...pane,
+          tabs: pane.tabs.map((t) => (t.id === tabId ? { ...t, scrollTop } : t)),
+        };
+      })
+    );
+  }, []);
+
   const reloadTabContent = useCallback((targetFilePath: string, newContent: string) => {
     const normTarget = normalizePath(targetFilePath);
     setPanes((prev) =>
       prev.map((pane) => ({
         ...pane,
         tabs: pane.tabs.map((tab) => {
+          if (tab.isDiff || tab.isGitDiff) return tab;
           const normTabPath = normalizePath(tab.filePath);
           if (normTabPath === normTarget) {
             return { ...tab, content: newContent };
@@ -537,7 +500,6 @@ export function usePanes() {
     );
   }, []);
 
-  // 現在のアクティブペインおよびアクティブタブの参照
   const activePane = panes.find((p) => p.id === activePaneId);
   const activeTab = activePane?.tabs.find((t) => t.id === activePane.activeTabId);
 
@@ -568,6 +530,7 @@ export function usePanes() {
     goToPrevTab,
     goToNthTab,
     closeActiveTab,
+    updateTabScrollTop,
     reloadTabContent,
   };
 }

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useRef, useCallback, useEffect } from 'react';
+import React, { createContext, useContext, useRef, useCallback, useEffect, useMemo } from 'react';
 import type { FileEntry } from '../types';
 import { useWorkspace } from '../hooks/useWorkspace';
 
@@ -36,7 +36,6 @@ export function WorkspaceProvider({
   const onFolderOpenedRef = useRef<(() => void) | undefined>(onFolderOpened);
   const onFolderLoadedRef = useRef<((path: string, name: string) => void) | undefined>(onFolderLoaded);
 
-  // プロップス変更時に ref を同期
   useEffect(() => {
     if (onError !== undefined) onErrorRef.current = onError;
     if (onFolderOpened !== undefined) onFolderOpenedRef.current = onFolderOpened;
@@ -55,24 +54,51 @@ export function WorkspaceProvider({
     onFolderLoadedRef.current = cb;
   }, []);
 
+  const handleError = useCallback((msg: string) => onErrorRef.current?.(msg), []);
+  const handleFolderOpened = useCallback(() => onFolderOpenedRef.current?.(), []);
+  const handleFolderLoaded = useCallback(
+    (path: string, name: string) => onFolderLoadedRef.current?.(path, name),
+    []
+  );
+
   const workspace = useWorkspace({
-    onError: (msg) => onErrorRef.current?.(msg),
-    onFolderOpened: () => onFolderOpenedRef.current?.(),
-    onFolderLoaded: (path, name) => onFolderLoadedRef.current?.(path, name),
+    onError: handleError,
+    onFolderOpened: handleFolderOpened,
+    onFolderLoaded: handleFolderLoaded,
   });
 
-  const value: WorkspaceContextValue = {
-    ...workspace,
-    registerOnError,
-    registerOnFolderOpened,
-    registerOnFolderLoaded,
-  };
-
-  return (
-    <WorkspaceContext.Provider value={value}>
-      {children}
-    </WorkspaceContext.Provider>
+  const value = useMemo<WorkspaceContextValue>(
+    () => ({
+      folderPath: workspace.folderPath,
+      folderName: workspace.folderName,
+      setFolderPath: workspace.setFolderPath,
+      setFolderName: workspace.setFolderName,
+      rootEntries: workspace.rootEntries,
+      isLoadingRoot: workspace.isLoadingRoot,
+      loadDirectory: workspace.loadDirectory,
+      handleOpenFolder: workspace.handleOpenFolder,
+      handleRefreshFolder: workspace.handleRefreshFolder,
+      registerOnError,
+      registerOnFolderOpened,
+      registerOnFolderLoaded,
+    }),
+    [
+      workspace.folderPath,
+      workspace.folderName,
+      workspace.setFolderPath,
+      workspace.setFolderName,
+      workspace.rootEntries,
+      workspace.isLoadingRoot,
+      workspace.loadDirectory,
+      workspace.handleOpenFolder,
+      workspace.handleRefreshFolder,
+      registerOnError,
+      registerOnFolderOpened,
+      registerOnFolderLoaded,
+    ]
   );
+
+  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
 }
 
 export function useWorkspaceContext(): WorkspaceContextValue {

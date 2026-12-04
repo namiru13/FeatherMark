@@ -1,38 +1,33 @@
-import React, { useRef, useState, useEffect, useCallback } from 'react';
+import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react';
 import DOMPurify from 'dompurify';
 import { invoke } from '@tauri-apps/api/core';
-import type { TabItem } from '../../types';
+import type { TabItem, DiffResult, DiffLineDto } from '../../types';
 import { useMermaidRenderer } from '../../hooks/useMermaidRenderer';
 import { DiffOverviewRuler } from './DiffOverviewRuler';
+import { DIFF_PURIFY_CONFIG, handleCodeBlockCopyClick } from '../../utils/markdownDom';
 import {
   extractSourceHunks,
   extractVisualHunks,
   type DiffHunkItem,
 } from '../../utils/diffHunkHelper';
 
-const diffPurifyConfig = {
-  USE_PROFILES: { html: true, svg: true, svgFilters: true },
-  ADD_TAGS: ['del', 'ins', 'input', 'button', 'foreignObject', 'style'],
-  ADD_ATTR: [
-    'class', 'data-lang', 'data-view', 'title', 'aria-label', 'id', 'src', 'alt',
-    'viewBox', 'd', 'x', 'y', 'rx', 'ry', 'fill', 'stroke', 'stroke-width',
-    'stroke-linecap', 'stroke-linejoin', 'style', 'transform',
-    'data-diff-mode', 'data-mermaid-old', 'data-mermaid-new'
-  ],
-  ALLOW_DATA_ATTR: true,
-};
-
-
 interface DiffViewerProps {
   tab: TabItem;
   effectiveTheme: 'light' | 'dark';
+  isActivePane?: boolean;
 }
 
-export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) => {
-  const [currentDiffResult, setCurrentDiffResult] = useState<any>(tab.diffResult);
-  const [diffViewMode, setDiffViewMode] = useState<'visual' | 'split' | 'split-visual'>(tab.diffViewMode || 'visual');
+export const DiffViewer: React.FC<DiffViewerProps> = ({
+  tab,
+  effectiveTheme,
+  isActivePane = true,
+}) => {
+  const [currentDiffResult, setCurrentDiffResult] = useState<DiffResult | undefined>(tab.diffResult);
+  const [diffViewMode, setDiffViewMode] = useState<'visual' | 'split' | 'split-visual'>(
+    tab.diffViewMode || 'visual'
+  );
   const [isRefreshing, setIsRefreshing] = useState(false);
-  
+
   const unifiedPaneRef = useRef<HTMLDivElement>(null);
   const leftPaneRef = useRef<HTMLDivElement>(null);
   const rightPaneRef = useRef<HTMLDivElement>(null);
@@ -46,60 +41,117 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
   const isSyncingRight = useRef(false);
 
   const isGitDiff = Boolean(tab.isGitDiff);
-  const [originalPathA, originalPathB] = tab.filePath.includes('::') ? tab.filePath.split('::') : ['', ''];
+  const [originalPathA, originalPathB] = tab.filePath.includes('::')
+    ? tab.filePath.split('::')
+    : ['', ''];
   const [isSwapped, setIsSwapped] = useState(false);
   const pathA = isSwapped ? originalPathB : originalPathA;
   const pathB = isSwapped ? originalPathA : originalPathB;
 
-  const gitFileName = tab.gitFilePath ? tab.gitFilePath.split(/[\\/]/).pop() || tab.gitFilePath : '';
+  const gitFileName = tab.gitFilePath
+    ? tab.gitFilePath.split(/[\\/]/).pop() || tab.gitFilePath
+    : '';
   const rev = tab.gitRevision || 'HEAD';
   const revLabel = rev === 'HEAD' ? 'HEAD (最新コミット)' : `コミット ${rev}`;
   const baseFileName = isGitDiff
     ? revLabel
-    : (pathA ? pathA.split(/[\\/]/).pop() || pathA : '基準ファイル');
+    : pathA
+    ? pathA.split(/[\\/]/).pop() || pathA
+    : '基準ファイル';
   const targetFileName = isGitDiff
     ? `現在の作業内容 (${gitFileName || 'ワーキングツリー'})`
-    : (pathB ? pathB.split(/[\\/]/).pop() || pathB : '対象ファイル');
+    : pathB
+    ? pathB.split(/[\\/]/).pop() || pathB
+    : '対象ファイル';
 
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // 差分データの再取得（ファイル変更時やマウント時、更新・入替ボタン押下時）
-  const refreshDiff = useCallback(async () => {
-    if (tab.isGitDiff) {
-      const targetFile = tab.gitFilePath || (tab.filePath.includes('::') ? tab.filePath.split('::')[1] : tab.filePath);
-      if (!targetFile) return;
+  // 差分データの取得共通処理（更新ボタン・入替ボタン押下時）
+  const fetchDiff = useCallback(
+    async (nextPathA: string, nextPathB: string) => {
+      if (tab.isGitDiff) {
+        const targetFile =
+          tab.gitFilePath || (tab.filePath.includes('::') ? tab.filePath.split('::')[1] : tab.filePath);
+        if (!targetFile) return;
+        try {
+          setIsRefreshing(true);
+          const res = await invoke<DiffResult>('compare_git_markdown', {
+            filePath: targetFile,
+            revision: tab.gitRevision || 'HEAD',
+          });
+          setCurrentDiffResult(res);
+        } catch (err) {
+          console.error('Failed to refresh git diff:', err);
+        } finally {
+          setIsRefreshing(false);
+        }
+        return;
+      }
+
+      if (!nextPathA || !nextPathB) return;
       try {
         setIsRefreshing(true);
-        const res = await invoke<any>('compare_git_markdown', {
-          filePath: targetFile,
-          revision: tab.gitRevision || 'HEAD',
+        const res = await invoke<DiffResult>('compare_markdown_files', {
+          oldPath: nextPathA,
+          newPath: nextPathB,
         });
         setCurrentDiffResult(res);
       } catch (err) {
-        console.error('Failed to refresh git diff:', err);
+        console.error('Failed to refresh diff:', err);
       } finally {
         setIsRefreshing(false);
       }
-      return;
-    }
+    },
+    [tab.isGitDiff, tab.gitFilePath, tab.filePath, tab.gitRevision]
+  );
 
-    if (!pathA || !pathB) return;
-    try {
-      setIsRefreshing(true);
-      const res = await invoke<any>('compare_markdown_files', { oldPath: pathA, newPath: pathB });
-      setCurrentDiffResult(res);
-    } catch (err) {
-      console.error('Failed to refresh diff:', err);
-    } finally {
-      setIsRefreshing(false);
-    }
-  }, [tab.isGitDiff, tab.gitFilePath, tab.filePath, tab.gitRevision, pathA, pathB]);
+  const refreshDiff = useCallback(() => {
+    void fetchDiff(pathA, pathB);
+  }, [fetchDiff, pathA, pathB]);
 
-  // 初回マウント時、または比較対象パス変更時に最新差分データを自動取得
+  const handleSwapFiles = () => {
+    const nextSwapped = !isSwapped;
+    setIsSwapped(nextSwapped);
+    const nextPathA = nextSwapped ? originalPathB : originalPathA;
+    const nextPathB = nextSwapped ? originalPathA : originalPathB;
+    void fetchDiff(nextPathA, nextPathB);
+  };
+
+  // 初期データが未取得の場合のみマウント時に非同期取得（StrictModeでも二重取得しない）
   useEffect(() => {
-    refreshDiff();
-  }, [refreshDiff]);
+    if (tab.diffResult) return;
+    let isMounted = true;
 
+    const loadInitial = async () => {
+      try {
+        if (tab.isGitDiff) {
+          const targetFile =
+            tab.gitFilePath || (tab.filePath.includes('::') ? tab.filePath.split('::')[1] : tab.filePath);
+          if (!targetFile) return;
+          const res = await invoke<DiffResult>('compare_git_markdown', {
+            filePath: targetFile,
+            revision: tab.gitRevision || 'HEAD',
+          });
+          if (isMounted) setCurrentDiffResult(res);
+          return;
+        }
+
+        if (!originalPathA || !originalPathB) return;
+        const res = await invoke<DiffResult>('compare_markdown_files', {
+          oldPath: originalPathA,
+          newPath: originalPathB,
+        });
+        if (isMounted) setCurrentDiffResult(res);
+      } catch (err) {
+        console.error('Failed to load initial diff:', err);
+      }
+    };
+
+    void loadInitial();
+    return () => {
+      isMounted = false;
+    };
+  }, [tab.diffResult, tab.isGitDiff, tab.gitFilePath, tab.filePath, tab.gitRevision, originalPathA, originalPathB]);
 
   // 同期スクロール処理
   const handleScrollLeft = () => {
@@ -128,12 +180,26 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
 
   const diffResult = currentDiffResult || tab.diffResult;
 
-  // 表示モードに応じたHTMLコンテンツ依存キー（モード切替時やデータ更新時に再レンダリング）
-  const diffContentKey = diffResult
-    ? `${diffViewMode}:${diffResult.unified_html?.length || 0}:${diffResult.old_html?.length || 0}:${diffResult.new_html?.length || 0}`
-    : null;
+  // DOMPurify のサニタイズ結果をメモ化（毎レンダーの再サニタイズを防止）
+  const sanitizedUnifiedHtml = useMemo(
+    () => (diffResult ? DOMPurify.sanitize(diffResult.unified_html, DIFF_PURIFY_CONFIG) : ''),
+    [diffResult]
+  );
+  const sanitizedOldHtml = useMemo(
+    () => (diffResult ? DOMPurify.sanitize(diffResult.old_html, DIFF_PURIFY_CONFIG) : ''),
+    [diffResult]
+  );
+  const sanitizedNewHtml = useMemo(
+    () => (diffResult ? DOMPurify.sanitize(diffResult.new_html, DIFF_PURIFY_CONFIG) : ''),
+    [diffResult]
+  );
 
-  // Mermaidダイアグラムの非同期描画 & UI制御
+  // 差分オブジェクト参照と表示モードから一意の依存キーを生成（同文字数編集時も確実に再描画）
+  const diffContentKey = useMemo(
+    () => (diffResult ? { diffViewMode, diffResult } : null),
+    [diffViewMode, diffResult]
+  );
+
   useMermaidRenderer(containerRef, diffContentKey, effectiveTheme);
 
   // 差分ブロック（Hunk）の抽出・追従
@@ -153,7 +219,6 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
         return;
       }
 
-      // ビジュアルモード（DOM描画およびMermaidレンダリング完了を待って計算）
       let items: DiffHunkItem[] = [];
       if (diffViewMode === 'split-visual') {
         items = extractVisualHunks(containerRef.current, {
@@ -172,7 +237,6 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
     return () => clearTimeout(timer);
   }, [diffResult, diffViewMode, diffContentKey]);
 
-  // hunks と activeHunkIndex の ref同期
   useEffect(() => {
     hunksRef.current = hunks;
   }, [hunks]);
@@ -181,7 +245,6 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
     activeHunkIndexRef.current = activeHunkIndex;
   }, [activeHunkIndex]);
 
-  // 特定の差分ブロックへのジャンプおよびターゲット強調アニメーション
   const handleSelectHunk = useCallback(
     (index: number) => {
       const currentHunks = hunksRef.current;
@@ -233,11 +296,10 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
         return;
       }
 
-      // ビジュアル表示（統合 / 分割）
       const leftPane = leftPaneRef.current;
       const rightPane = rightPaneRef.current;
       const isSplitVis = diffViewMode === 'split-visual';
-      const mainPane = isSplitVis ? (rightPane || leftPane) : unifiedPaneRef.current;
+      const mainPane = isSplitVis ? rightPane || leftPane : unifiedPaneRef.current;
 
       if (mainPane) {
         const el = hunk.element;
@@ -287,7 +349,6 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
     [diffViewMode]
   );
 
-  // 前後の差分への移動
   const handleJumpHunk = useCallback(
     (direction: 'next' | 'prev') => {
       const currentHunks = hunksRef.current;
@@ -304,8 +365,10 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
     [handleSelectHunk]
   );
 
-  // キーボードショートカット（F7: 次へ / Shift+F7: 前へ / Alt+↓: 次へ / Alt+↑: 前へ）
+  // アクティブペインでのみ差分ジャンプショートカットを受け付ける
   useEffect(() => {
+    if (!isActivePane) return;
+
     const handleKeyDown = (e: KeyboardEvent) => {
       const activeEl = document.activeElement as HTMLElement | null;
       if (
@@ -338,42 +401,10 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [handleJumpHunk]);
+  }, [handleJumpHunk, isActivePane]);
 
-  // コードブロックのコピーボタン処理
   const handleCopyClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const target = e.target as HTMLElement;
-    const copyBtn = target.closest('.code-copy-btn, .code-block-copy-btn') as HTMLButtonElement | null;
-    if (copyBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      const container = copyBtn.closest('.code-block-container');
-      const pre = container ? container.querySelector('pre') : copyBtn.closest('pre');
-      if (!pre) return;
-      const code = pre.querySelector('code');
-      const text = code ? code.textContent || '' : (pre.textContent || '').replace(/コピー(完了)?$/, '');
-
-      const existingTimer = copyBtn.getAttribute('data-timer-id');
-      if (existingTimer) {
-        window.clearTimeout(parseInt(existingTimer, 10));
-      }
-
-      navigator.clipboard.writeText(text).then(() => {
-        copyBtn.classList.add('copied');
-        const textSpan = copyBtn.querySelector('.code-copy-text, .copy-btn-text');
-        if (textSpan) textSpan.textContent = 'コピー完了';
-        copyBtn.setAttribute('title', 'コピー完了');
-        const timerId = window.setTimeout(() => {
-          copyBtn.classList.remove('copied');
-          if (textSpan) textSpan.textContent = 'コピー';
-          copyBtn.setAttribute('title', 'コードをコピー');
-          copyBtn.removeAttribute('data-timer-id');
-        }, 2000);
-        copyBtn.setAttribute('data-timer-id', timerId.toString());
-      }).catch((err) => {
-        console.error('クリップボードへのコピーに失敗しました:', err);
-      });
-    }
+    handleCodeBlockCopyClick(e);
   };
 
   if (!diffResult) {
@@ -383,7 +414,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
   const activeScrollContainerRef = diffViewMode === 'visual' ? unifiedPaneRef : rightPaneRef;
 
   return (
-    <div 
+    <div
       ref={containerRef}
       onClick={handleCopyClick}
       className="diff-viewer-container markdown-container"
@@ -398,7 +429,6 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
             <span className="diff-stat-del">-{diffResult.stats.deletions}</span>
           </div>
 
-          {/* 差分ナビゲーション */}
           <div className="diff-nav-group" title="差分ナビゲーション (F7 / Shift+F7 / Alt+↑↓)">
             <button
               type="button"
@@ -429,10 +459,10 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
             </button>
           </div>
 
-          <button 
-            type="button" 
-            className="diff-mode-btn" 
-            onClick={refreshDiff} 
+          <button
+            type="button"
+            className="diff-mode-btn"
+            onClick={refreshDiff}
             disabled={isRefreshing}
             title="最新のファイル内容で差分を再計算"
             style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '8px', cursor: 'pointer' }}
@@ -440,10 +470,10 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
             🔄 {isRefreshing ? '更新中...' : '再計算'}
           </button>
           {!isGitDiff && (
-            <button 
-              type="button" 
-              className="diff-mode-btn" 
-              onClick={() => setIsSwapped((prev) => !prev)} 
+            <button
+              type="button"
+              className="diff-mode-btn"
+              onClick={handleSwapFiles}
               disabled={isRefreshing}
               title="基準ファイルと対象ファイルを入れ替えて比較"
               style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '6px', cursor: 'pointer' }}
@@ -454,21 +484,21 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
         </div>
         <div className="diff-toolbar-right">
           <div className="diff-mode-toggle">
-            <button 
+            <button
               type="button"
               className={`diff-mode-btn ${diffViewMode === 'visual' ? 'active' : ''}`}
               onClick={() => setDiffViewMode('visual')}
             >
               ビジュアル(統合)
             </button>
-            <button 
+            <button
               type="button"
               className={`diff-mode-btn ${diffViewMode === 'split-visual' ? 'active' : ''}`}
               onClick={() => setDiffViewMode('split-visual')}
             >
               ビジュアル(分割)
             </button>
-            <button 
+            <button
               type="button"
               className={`diff-mode-btn ${diffViewMode === 'split' ? 'active' : ''}`}
               onClick={() => setDiffViewMode('split')}
@@ -480,7 +510,6 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
       </div>
 
       <div className="diff-body-wrapper">
-        {/* Overview Ruler（左端） */}
         <DiffOverviewRuler
           hunks={hunks}
           activeIndex={activeHunkIndex}
@@ -489,62 +518,62 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
         />
 
         {diffViewMode === 'visual' ? (
-          <div 
-            ref={unifiedPaneRef}
-            className="diff-unified-content markdown-body"
-          >
-            <div 
-              dangerouslySetInnerHTML={{ 
-                __html: DOMPurify.sanitize(diffResult.unified_html, diffPurifyConfig) 
-              }} 
-            />
+          <div ref={unifiedPaneRef} className="diff-unified-content markdown-body">
+            <div dangerouslySetInnerHTML={{ __html: sanitizedUnifiedHtml }} />
           </div>
         ) : diffViewMode === 'split-visual' ? (
-          <div className="diff-split-container" style={{ display: 'flex', flexDirection: 'row', width: '100%', height: '100%', overflow: 'hidden' }}>
-            <div className="diff-split-column left" style={{ flex: '1 1 50%', width: '50%', maxWidth: '50%', minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+          <div
+            className="diff-split-container"
+            style={{ display: 'flex', flexDirection: 'row', width: '100%', height: '100%', overflow: 'hidden' }}
+          >
+            <div
+              className="diff-split-column left"
+              style={{ flex: '1 1 50%', width: '50%', maxWidth: '50%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
+            >
               <div className="diff-pane-header">
                 <span className="diff-pane-tag left">{isGitDiff ? 'Git' : '基準'}</span>
                 <span className="diff-pane-filename">{baseFileName}</span>
               </div>
-              <div 
-                className="diff-split-pane left diff-visual-left markdown-body" 
-                ref={leftPaneRef} 
+              <div
+                className="diff-split-pane left diff-visual-left markdown-body"
+                ref={leftPaneRef}
                 onScroll={handleScrollLeft}
                 style={{ padding: '16px', display: 'block', width: '100%', overflowY: 'auto' }}
-                dangerouslySetInnerHTML={{ 
-                  __html: DOMPurify.sanitize(diffResult.old_html, diffPurifyConfig) 
-                }} 
+                dangerouslySetInnerHTML={{ __html: sanitizedOldHtml }}
               />
             </div>
-            <div className="diff-split-column right" style={{ flex: '1 1 50%', width: '50%', maxWidth: '50%', minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+            <div
+              className="diff-split-column right"
+              style={{ flex: '1 1 50%', width: '50%', maxWidth: '50%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
+            >
               <div className="diff-pane-header">
                 <span className="diff-pane-tag right">{isGitDiff ? 'ローカル' : '対象'}</span>
                 <span className="diff-pane-filename">{targetFileName}</span>
               </div>
-              <div 
-                className="diff-split-pane right diff-visual-right markdown-body" 
-                ref={rightPaneRef} 
+              <div
+                className="diff-split-pane right diff-visual-right markdown-body"
+                ref={rightPaneRef}
                 onScroll={handleScrollRight}
                 style={{ padding: '16px', display: 'block', width: '100%', overflowY: 'auto' }}
-                dangerouslySetInnerHTML={{ 
-                  __html: DOMPurify.sanitize(diffResult.new_html, diffPurifyConfig) 
-                }} 
+                dangerouslySetInnerHTML={{ __html: sanitizedNewHtml }}
               />
             </div>
           </div>
         ) : (
-          <div className="diff-split-container" style={{ display: 'flex', flexDirection: 'row', width: '100%', height: '100%', overflow: 'hidden' }}>
-            <div className="diff-split-column left" style={{ flex: '1 1 50%', width: '50%', maxWidth: '50%', minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+          <div
+            className="diff-split-container"
+            style={{ display: 'flex', flexDirection: 'row', width: '100%', height: '100%', overflow: 'hidden' }}
+          >
+            <div
+              className="diff-split-column left"
+              style={{ flex: '1 1 50%', width: '50%', maxWidth: '50%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
+            >
               <div className="diff-pane-header">
                 <span className="diff-pane-tag left">{isGitDiff ? 'Git' : '基準'}</span>
                 <span className="diff-pane-filename">{baseFileName}</span>
               </div>
-              <div 
-                className="diff-split-pane left" 
-                ref={leftPaneRef} 
-                onScroll={handleScrollLeft}
-              >
-                {diffResult.left_lines.map((line: any, i: number) => (
+              <div className="diff-split-pane left" ref={leftPaneRef} onScroll={handleScrollLeft}>
+                {diffResult.left_lines.map((line: DiffLineDto, i: number) => (
                   <div key={`l-${i}`} className={`diff-line ${line.kind}`}>
                     <div className="diff-line-num">{line.line_idx !== null ? line.line_idx + 1 : ''}</div>
                     <div className="diff-line-content">{line.text || ' '}</div>
@@ -552,17 +581,16 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
                 ))}
               </div>
             </div>
-            <div className="diff-split-column right" style={{ flex: '1 1 50%', width: '50%', maxWidth: '50%', minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+            <div
+              className="diff-split-column right"
+              style={{ flex: '1 1 50%', width: '50%', maxWidth: '50%', minWidth: 0, display: 'flex', flexDirection: 'column' }}
+            >
               <div className="diff-pane-header">
                 <span className="diff-pane-tag right">{isGitDiff ? 'ローカル' : '対象'}</span>
                 <span className="diff-pane-filename">{targetFileName}</span>
               </div>
-              <div 
-                className="diff-split-pane right" 
-                ref={rightPaneRef} 
-                onScroll={handleScrollRight}
-              >
-                {diffResult.right_lines.map((line: any, i: number) => (
+              <div className="diff-split-pane right" ref={rightPaneRef} onScroll={handleScrollRight}>
+                {diffResult.right_lines.map((line: DiffLineDto, i: number) => (
                   <div key={`r-${i}`} className={`diff-line ${line.kind}`}>
                     <div className="diff-line-num">{line.line_idx !== null ? line.line_idx + 1 : ''}</div>
                     <div className="diff-line-content">{line.text || ' '}</div>
@@ -576,5 +604,3 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ tab, effectiveTheme }) =
     </div>
   );
 };
-
-

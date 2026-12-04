@@ -5,7 +5,7 @@ use std::process::Command;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use crate::commands::diff::compare_markdown_text;
+use crate::commands::diff::compare_markdown_text_sync;
 use crate::diff::DiffResult;
 
 #[cfg(windows)]
@@ -58,7 +58,9 @@ fn find_repo_root(file_path: &Path) -> Result<PathBuf, String> {
     let start_dir = if file_path.is_dir() {
         file_path
     } else {
-        file_path.parent().ok_or_else(|| "親ディレクトリを取得できませんでした".to_string())?
+        file_path
+            .parent()
+            .ok_or_else(|| "親ディレクトリを取得できませんでした".to_string())?
     };
 
     let mut cmd = create_git_command();
@@ -66,7 +68,9 @@ fn find_repo_root(file_path: &Path) -> Result<PathBuf, String> {
         .arg("--show-toplevel")
         .current_dir(start_dir);
 
-    let output = cmd.output().map_err(|e| format!("Gitコマンドの実行に失敗しました: {}", e))?;
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Gitコマンドの実行に失敗しました: {}", e))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Gitリポジトリが見つかりません: {}", err.trim()));
@@ -80,31 +84,52 @@ fn find_repo_root(file_path: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(root_str))
 }
 
+/// スラッシュ区切りパスをセグメント比較してリポジトリ相対パスを安全に抽出する
+fn strip_root_segments(root_str: &str, file_str: &str) -> Option<String> {
+    let clean_root = root_str
+        .replace('\\', "/")
+        .trim_start_matches("//?/")
+        .trim_start_matches("/?/")
+        .trim_end_matches('/')
+        .to_string();
+    let clean_file = file_str
+        .replace('\\', "/")
+        .trim_start_matches("//?/")
+        .trim_start_matches("/?/")
+        .to_string();
+
+    let root_segs: Vec<&str> = clean_root.split('/').filter(|s| !s.is_empty()).collect();
+    let file_segs: Vec<&str> = clean_file.split('/').filter(|s| !s.is_empty()).collect();
+
+    if root_segs.is_empty() || file_segs.len() <= root_segs.len() {
+        return None;
+    }
+
+    // パス境界単位で比較（Windows大文字小文字無視・Unicodeバイト長ズレ防止）
+    let matches_prefix = root_segs
+        .iter()
+        .zip(file_segs.iter())
+        .all(|(r, f)| r.to_lowercase() == f.to_lowercase());
+
+    if matches_prefix {
+        Some(file_segs[root_segs.len()..].join("/"))
+    } else {
+        None
+    }
+}
+
 /// Gitリポジトリ内での相対パス（スラッシュ区切り）を特定する
 fn get_git_relative_path(repo_root: &Path, file_path: &Path) -> Result<String, String> {
-    // 1. まず標準的なパス計算（日本語パスや記号パスがGitによりエスケープされるのを防ぐ）
-    let norm_root = repo_root.to_string_lossy().replace('\\', "/");
-    let norm_root_clean = norm_root.trim_end_matches('/');
-    let norm_file = file_path.to_string_lossy().replace('\\', "/");
-
-    if norm_file.to_lowercase().starts_with(&norm_root_clean.to_lowercase()) {
-        let rel = norm_file[norm_root_clean.len()..].trim_start_matches('/');
+    // 1. セグメント単位の安全なパス計算（ディレクトリ境界誤一致・UTF-8スライスパニック防止）
+    let root_lossy = repo_root.to_string_lossy();
+    let file_lossy = file_path.to_string_lossy();
+    if let Some(rel) = strip_root_segments(&root_lossy, &file_lossy) {
         if !rel.is_empty() {
-            return Ok(rel.to_string());
+            return Ok(rel);
         }
     }
 
-    // 2. Windows等のUNCプレフィックス (\\?\C:\...) 対応
-    let clean_root_str = norm_root_clean.trim_start_matches("//?/").trim_start_matches("/?/");
-    let clean_file_str = norm_file.trim_start_matches("//?/").trim_start_matches("/?/");
-    if clean_file_str.to_lowercase().starts_with(&clean_root_str.to_lowercase()) {
-        let rel = clean_file_str[clean_root_str.len()..].trim_start_matches('/');
-        if !rel.is_empty() {
-            return Ok(rel.to_string());
-        }
-    }
-
-    // 3. git ls-files --full-name によるフォールバック
+    // 2. git ls-files --full-name によるフォールバック
     let parent_dir = if file_path.is_dir() {
         file_path
     } else {
@@ -114,6 +139,7 @@ fn get_git_relative_path(repo_root: &Path, file_path: &Path) -> Result<String, S
     let mut cmd = create_git_command();
     cmd.arg("ls-files")
         .arg("--full-name")
+        .arg("--")
         .arg(file_path)
         .current_dir(parent_dir);
 
@@ -130,10 +156,7 @@ fn get_git_relative_path(repo_root: &Path, file_path: &Path) -> Result<String, S
     Err("ファイルは指定されたGitリポジトリ内にありません".to_string())
 }
 
-
-/// 指定ファイルのGitステータスを取得する
-#[tauri::command]
-pub fn check_git_status(file_path: String) -> Result<GitStatusInfo, String> {
+pub fn check_git_status_sync(file_path: String) -> Result<GitStatusInfo, String> {
     if !is_git_available() {
         return Ok(GitStatusInfo {
             is_git_available: false,
@@ -164,35 +187,43 @@ pub fn check_git_status(file_path: String) -> Result<GitStatusInfo, String> {
 
     let rel_path = get_git_relative_path(&repo_root, path).ok();
 
-    // HEADが存在するか確認
     let mut head_cmd = create_git_command();
-    head_cmd.arg("rev-parse")
+    head_cmd
+        .arg("rev-parse")
         .arg("--verify")
         .arg("HEAD")
         .current_dir(&repo_root);
     let has_head = head_cmd.output().map(|o| o.status.success()).unwrap_or(false);
 
-    // 現在のブランチ名を取得
     let mut branch_cmd = create_git_command();
-    branch_cmd.arg("branch")
+    branch_cmd
+        .arg("branch")
         .arg("--show-current")
         .current_dir(&repo_root);
     let branch = branch_cmd.output().ok().and_then(|o| {
         if o.status.success() {
             let b = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if b.is_empty() { None } else { Some(b) }
+            if b.is_empty() {
+                None
+            } else {
+                Some(b)
+            }
         } else {
             None
         }
     });
 
-    // ファイルがGit追跡対象か確認
     let mut tracked_cmd = create_git_command();
-    tracked_cmd.arg("ls-files")
+    tracked_cmd
+        .arg("ls-files")
         .arg("--error-unmatch")
+        .arg("--")
         .arg(path)
         .current_dir(&repo_root);
-    let is_tracked = tracked_cmd.output().map(|o| o.status.success()).unwrap_or(false);
+    let is_tracked = tracked_cmd
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
 
     Ok(GitStatusInfo {
         is_git_available: true,
@@ -205,8 +236,20 @@ pub fn check_git_status(file_path: String) -> Result<GitStatusInfo, String> {
     })
 }
 
+/// 指定ファイルのGitステータスを取得する
+#[tauri::command]
+pub async fn check_git_status(file_path: String) -> Result<GitStatusInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || check_git_status_sync(file_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Git上の特定リビジョンからファイル内容を取得する
 pub fn get_git_file_content(file_path: &str, revision: &str) -> Result<String, String> {
+    let rev = revision.trim();
+    if rev.is_empty() || rev.starts_with('-') {
+        return Err(format!("不正なリビジョン指定です: {}", revision));
+    }
     if !is_git_available() {
         return Err("Git CLIがシステムに見つかりません。Gitがインストールされており、環境変数PATHが通っていることを確認してください。".to_string());
     }
@@ -215,19 +258,21 @@ pub fn get_git_file_content(file_path: &str, revision: &str) -> Result<String, S
     let repo_root = find_repo_root(path)?;
     let relative_path = get_git_relative_path(&repo_root, path)?;
 
-    let spec = format!("{}:{}", revision, relative_path);
+    let spec = format!("{}:{}", rev, relative_path);
 
     let mut cmd = create_git_command();
-    cmd.arg("show")
-        .arg(&spec)
-        .current_dir(&repo_root);
+    cmd.arg("show").arg(&spec).current_dir(&repo_root);
 
-    let output = cmd.output().map_err(|e| format!("Gitの実行に失敗しました: {}", e))?;
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Gitの実行に失敗しました: {}", e))?;
 
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr);
         let trimmed_err = err_msg.trim();
-        if trimmed_err.contains("does not exist in") || trimmed_err.contains("exists on disk, but not in") {
+        if trimmed_err.contains("does not exist in")
+            || trimmed_err.contains("exists on disk, but not in")
+        {
             return Err(format!(
                 "リビジョン '{}' にファイル '{}' が存在しません（新規追加または未追跡のファイルです）",
                 revision, relative_path
@@ -240,20 +285,33 @@ pub fn get_git_file_content(file_path: &str, revision: &str) -> Result<String, S
         .map_err(|_| "ファイル内容をUTF-8文字列としてデコードできませんでした".to_string())
 }
 
-/// 最新コミット（または指定リビジョン）とローカル作業ツリーのMarkdownファイルを差分比較する
-#[tauri::command]
-pub fn compare_git_markdown(file_path: String, revision: Option<String>) -> Result<DiffResult, String> {
+pub fn compare_git_markdown_sync(
+    file_path: String,
+    revision: Option<String>,
+) -> Result<DiffResult, String> {
     let rev = revision.unwrap_or_else(|| "HEAD".to_string());
     let git_text = get_git_file_content(&file_path, &rev)?;
     let local_text = fs::read_to_string(&file_path)
         .map_err(|e| format!("ローカル作業ファイルの読み込みに失敗しました ({}): {}", file_path, e))?;
 
-    compare_markdown_text(git_text, local_text)
+    compare_markdown_text_sync(git_text, local_text)
 }
 
-/// 指定ファイルが変更された過去のコミット履歴一覧を取得する
+/// 最新コミット（または指定リビジョン）とローカル作業ツリーのMarkdownファイルを差分比較する
 #[tauri::command]
-pub fn get_git_commit_history(file_path: String, max_count: Option<u32>) -> Result<Vec<GitCommitInfo>, String> {
+pub async fn compare_git_markdown(
+    file_path: String,
+    revision: Option<String>,
+) -> Result<DiffResult, String> {
+    tauri::async_runtime::spawn_blocking(move || compare_git_markdown_sync(file_path, revision))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub fn get_git_commit_history_sync(
+    file_path: String,
+    max_count: Option<u32>,
+) -> Result<Vec<GitCommitInfo>, String> {
     if !is_git_available() {
         return Err("Git CLIが利用できません".to_string());
     }
@@ -272,7 +330,9 @@ pub fn get_git_commit_history(file_path: String, max_count: Option<u32>) -> Resu
         .arg(&relative_path)
         .current_dir(&repo_root);
 
-    let output = cmd.output().map_err(|e| format!("Gitの実行に失敗しました: {}", e))?;
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Gitの実行に失敗しました: {}", e))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("コミット履歴の取得に失敗しました: {}", err.trim()));
@@ -303,13 +363,23 @@ pub fn get_git_commit_history(file_path: String, max_count: Option<u32>) -> Resu
     Ok(commits)
 }
 
+/// 指定ファイルが変更された過去のコミット履歴一覧を取得する
+#[tauri::command]
+pub async fn get_git_commit_history(
+    file_path: String,
+    max_count: Option<u32>,
+) -> Result<Vec<GitCommitInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || get_git_commit_history_sync(file_path, max_count))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_is_git_available() {
-        // 通常の開発環境ではgitが利用可能
         let available = is_git_available();
         println!("Git available: {}", available);
     }
@@ -321,7 +391,7 @@ mod tests {
         let readme_str = readme_path.to_string_lossy().into_owned();
 
         if is_git_available() {
-            let status = check_git_status(readme_str).expect("status check should succeed");
+            let status = check_git_status_sync(readme_str).expect("status check should succeed");
             assert!(status.is_git_available);
             assert!(status.is_repo);
             assert!(status.has_head);
@@ -351,7 +421,7 @@ mod tests {
         let readme_str = readme_path.to_string_lossy().into_owned();
 
         if is_git_available() {
-            let diff = compare_git_markdown(readme_str, Some("HEAD".to_string()));
+            let diff = compare_git_markdown_sync(readme_str, Some("HEAD".to_string()));
             assert!(diff.is_ok());
         }
     }
@@ -359,7 +429,10 @@ mod tests {
     #[test]
     fn test_git_untracked_file_error() {
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let nonexistent_path = Path::new(manifest_dir).parent().unwrap().join("completely_nonexistent_file_xyz.md");
+        let nonexistent_path = Path::new(manifest_dir)
+            .parent()
+            .unwrap()
+            .join("completely_nonexistent_file_xyz.md");
         let nonexistent_str = nonexistent_path.to_string_lossy().into_owned();
 
         if is_git_available() {
@@ -377,7 +450,7 @@ mod tests {
         let readme_str = readme_path.to_string_lossy().into_owned();
 
         if is_git_available() {
-            let history = get_git_commit_history(readme_str, Some(10));
+            let history = get_git_commit_history_sync(readme_str, Some(10));
             assert!(history.is_ok());
             let commits = history.unwrap();
             assert!(!commits.is_empty());
@@ -392,5 +465,24 @@ mod tests {
         let rel = get_git_relative_path(root, file).unwrap();
         assert_eq!(rel, "20_画面設計書_md/版_仕様書.md");
     }
-}
 
+    #[test]
+    fn test_strip_root_segments_boundary() {
+        assert_eq!(
+            strip_root_segments("C:/Users/test/repo", "C:/Users/test/repo-other/doc.md"),
+            None
+        );
+        assert_eq!(
+            strip_root_segments("C:/Users/test/repo", "C:/Users/test/repo/doc.md"),
+            Some("doc.md".to_string())
+        );
+    }
+
+    #[test]
+    fn test_get_git_file_content_rejects_invalid_revisions() {
+        assert!(get_git_file_content("README.md", "").is_err());
+        assert!(get_git_file_content("README.md", "   ").is_err());
+        assert!(get_git_file_content("README.md", "--help").is_err());
+        assert!(get_git_file_content("README.md", " --help").is_err());
+    }
+}

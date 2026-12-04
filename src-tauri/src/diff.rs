@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
+use crate::utils::normalize_newlines_and_bom;
 
 #[derive(Serialize)]
 pub struct DiffLineDto {
@@ -26,49 +28,34 @@ pub struct DiffResult {
 
 pub fn compute_diff(old_text: &str, new_text: &str, old_html: &str, new_html: &str) -> DiffResult {
     // 改行コード（CRLF / LF）やBOMの違いで全行が差分扱いになるのを防ぐため、LFに統一
-    let old_clean = old_text.strip_prefix('\u{feff}').unwrap_or(old_text).replace("\r\n", "\n");
-    let new_clean = new_text.strip_prefix('\u{feff}').unwrap_or(new_text).replace("\r\n", "\n");
+    let old_clean = normalize_newlines_and_bom(old_text);
+    let new_clean = normalize_newlines_and_bom(new_text);
 
-    // 1. Line-by-line diff for Split View
+    // 1. Line-by-line diff for Split View（置換ブロックは左右を横並びに整列）
     let text_diff = TextDiff::from_lines(&old_clean, &new_clean);
     let mut left_lines = Vec::new();
     let mut right_lines = Vec::new();
     let mut additions = 0;
     let mut deletions = 0;
-    
+
     let mut old_idx = 0;
     let mut new_idx = 0;
 
     for op in text_diff.ops() {
+        let mut del_chunk: Vec<(String, usize)> = Vec::new();
+        let mut ins_chunk: Vec<(String, usize)> = Vec::new();
+
         for change in text_diff.iter_changes(op) {
             let val = change.value().trim_end_matches(['\r', '\n']).to_string();
             match change.tag() {
                 ChangeTag::Delete => {
                     deletions += 1;
-                    left_lines.push(DiffLineDto {
-                        kind: "delete".to_string(),
-                        text: val.clone(),
-                        line_idx: Some(old_idx),
-                    });
-                    right_lines.push(DiffLineDto {
-                        kind: "equal".to_string(), // filler for alignment
-                        text: "".to_string(),
-                        line_idx: None,
-                    });
+                    del_chunk.push((val, old_idx));
                     old_idx += 1;
                 }
                 ChangeTag::Insert => {
                     additions += 1;
-                    left_lines.push(DiffLineDto {
-                        kind: "equal".to_string(), // filler for alignment
-                        text: "".to_string(),
-                        line_idx: None,
-                    });
-                    right_lines.push(DiffLineDto {
-                        kind: "insert".to_string(),
-                        text: val.clone(),
-                        line_idx: Some(new_idx),
-                    });
+                    ins_chunk.push((val, new_idx));
                     new_idx += 1;
                 }
                 ChangeTag::Equal => {
@@ -79,12 +66,43 @@ pub fn compute_diff(old_text: &str, new_text: &str, old_html: &str, new_html: &s
                     });
                     right_lines.push(DiffLineDto {
                         kind: "equal".to_string(),
-                        text: val.clone(),
+                        text: val,
                         line_idx: Some(new_idx),
                     });
                     old_idx += 1;
                     new_idx += 1;
                 }
+            }
+        }
+
+        let max_len = del_chunk.len().max(ins_chunk.len());
+        for i in 0..max_len {
+            if let Some((text, idx)) = del_chunk.get(i) {
+                left_lines.push(DiffLineDto {
+                    kind: "delete".to_string(),
+                    text: text.clone(),
+                    line_idx: Some(*idx),
+                });
+            } else {
+                left_lines.push(DiffLineDto {
+                    kind: "equal".to_string(),
+                    text: String::new(),
+                    line_idx: None,
+                });
+            }
+
+            if let Some((text, idx)) = ins_chunk.get(i) {
+                right_lines.push(DiffLineDto {
+                    kind: "insert".to_string(),
+                    text: text.clone(),
+                    line_idx: Some(*idx),
+                });
+            } else {
+                right_lines.push(DiffLineDto {
+                    kind: "equal".to_string(),
+                    text: String::new(),
+                    line_idx: None,
+                });
             }
         }
     }
@@ -116,21 +134,41 @@ fn strip_html_tags_and_unescape(html_str: &str) -> String {
         .to_string()
 }
 
+/// FNV-1a 64bit ハッシュ（同一Mermaidブロックの安定識別用）
+fn fnv1a_hash(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in s.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 #[derive(Clone, Debug)]
 struct MaskedMermaid {
     raw_code: String,
     full_html: String,
 }
 
-fn mask_mermaid_blocks(html: &str, side: &str) -> (String, Vec<MaskedMermaid>) {
+const MERMAID_TOKEN_PREFIX: &str = "<fm-mermaid hash=\"";
+const MERMAID_TOKEN_SUFFIX: &str = "\">";
+
+fn parse_mermaid_token(token: &str) -> Option<u64> {
+    let inner = token
+        .strip_prefix(MERMAID_TOKEN_PREFIX)?
+        .strip_suffix(MERMAID_TOKEN_SUFFIX)?;
+    u64::from_str_radix(inner, 16).ok()
+}
+
+fn mask_mermaid_blocks(html: &str) -> (String, HashMap<u64, MaskedMermaid>) {
     static RE_MERMAID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE_MERMAID.get_or_init(|| {
         regex::Regex::new(r#"(?s)<div class="[^"]*code-block-mermaid[^"]*"[^>]*>.*?</div>\s*<pre><code[^>]*>(.*?)</code></pre>\s*</div>"#).unwrap()
     });
 
-    let mut list = Vec::new();
+    let mut map = HashMap::new();
     let mut offset = 0;
-    let mut out = String::new();
+    let mut out = String::with_capacity(html.len());
 
     for caps in re.captures_iter(html) {
         let whole = caps.get(0).unwrap();
@@ -138,19 +176,18 @@ fn mask_mermaid_blocks(html: &str, side: &str) -> (String, Vec<MaskedMermaid>) {
 
         let code_inner = &caps[1];
         let raw_code = strip_html_tags_and_unescape(code_inner);
-        let idx = list.len();
-        list.push(MaskedMermaid {
+        let hash = fnv1a_hash(&raw_code);
+        map.entry(hash).or_insert_with(|| MaskedMermaid {
             raw_code,
             full_html: whole.as_str().to_string(),
         });
 
-        // プレースホルダーを挿入
-        out.push_str(&format!("<div data-mermaid-block=\"{}:{}\"></div>", side, idx));
+        out.push_str(&format!("{}{:016x}{}", MERMAID_TOKEN_PREFIX, hash, MERMAID_TOKEN_SUFFIX));
         offset = whole.end();
     }
     out.push_str(&html[offset..]);
 
-    (out, list)
+    (out, map)
 }
 
 fn generate_mermaid_code_diff_html(diff_mode: &str, old_val: &str, new_val: &str) -> String {
@@ -201,7 +238,6 @@ fn build_diff_mermaid_html(
     diff_mode: &str,
     old_code: Option<&str>,
     new_code: Option<&str>,
-    _fallback_html: &str,
 ) -> String {
     let old_val = old_code.unwrap_or("");
     let new_val = new_code.unwrap_or("");
@@ -219,148 +255,28 @@ fn build_diff_mermaid_html(
     )
 }
 
-fn restore_mermaid_blocks(
-    unified_html: String,
-    left_html: String,
-    right_html: String,
-    old_blocks: &[MaskedMermaid],
-    new_blocks: &[MaskedMermaid],
-) -> (String, String, String) {
-    static RE_PAIR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re_pair = RE_PAIR.get_or_init(|| {
-        regex::Regex::new(r#"(?s)<del[^>]*><div data-mermaid-block="old:(\d+)"></div></del>\s*<ins[^>]*><div data-mermaid-block="new:(\d+)"></div></ins>"#).unwrap()
-    });
-
-    static RE_OLD_DEL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re_old_del = RE_OLD_DEL.get_or_init(|| {
-        regex::Regex::new(r#"(?s)<del[^>]*><div data-mermaid-block="old:(\d+)"></div></del>"#).unwrap()
-    });
-
-    static RE_NEW_INS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re_new_ins = RE_NEW_INS.get_or_init(|| {
-        regex::Regex::new(r#"(?s)<ins[^>]*><div data-mermaid-block="new:(\d+)"></div></ins>"#).unwrap()
-    });
-
-    static RE_OLD_SINGLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re_old_single = RE_OLD_SINGLE.get_or_init(|| {
-        regex::Regex::new(r#"(?s)<div data-mermaid-block="old:(\d+)"></div>"#).unwrap()
-    });
-
-    static RE_NEW_SINGLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re_new_single = RE_NEW_SINGLE.get_or_init(|| {
-        regex::Regex::new(r#"(?s)<div data-mermaid-block="new:(\d+)"></div>"#).unwrap()
-    });
-
-    // 1. unified_html の復元
-    // まず pair（変更されたブロック）を置換
-    let u1 = re_pair.replace_all(&unified_html, |caps: &regex::Captures| {
-        let o_idx: usize = caps[1].parse().unwrap_or(0);
-        let n_idx: usize = caps[2].parse().unwrap_or(0);
-        let o_code = old_blocks.get(o_idx).map(|b| b.raw_code.as_str()).unwrap_or("");
-        let n_code = new_blocks.get(n_idx).map(|b| b.raw_code.as_str()).unwrap_or("");
-        build_diff_mermaid_html("unified", Some(o_code), Some(n_code), "")
-    });
-
-    // 削除されたブロック
-    let u2 = re_old_del.replace_all(&u1, |caps: &regex::Captures| {
-        let o_idx: usize = caps[1].parse().unwrap_or(0);
-        let o_code = old_blocks.get(o_idx).map(|b| b.raw_code.as_str()).unwrap_or("");
-        build_diff_mermaid_html("unified", Some(o_code), None, "")
-    });
-
-    // 追加されたブロック
-    let u3 = re_new_ins.replace_all(&u2, |caps: &regex::Captures| {
-        let n_idx: usize = caps[1].parse().unwrap_or(0);
-        let n_code = new_blocks.get(n_idx).map(|b| b.raw_code.as_str()).unwrap_or("");
-        build_diff_mermaid_html("unified", None, Some(n_code), "")
-    });
-
-    // 単独で残った old / new
-    let u4 = re_old_single.replace_all(&u3, |caps: &regex::Captures| {
-        let o_idx: usize = caps[1].parse().unwrap_or(0);
-        let o_code = old_blocks.get(o_idx).map(|b| b.raw_code.as_str()).unwrap_or("");
-        // もし対応する新ブロックがあれば差分、なければ通常
-        let n_code = new_blocks.get(o_idx).map(|b| b.raw_code.as_str());
-        if let Some(nc) = n_code {
-            if nc == o_code {
-                old_blocks.get(o_idx).map(|b| b.full_html.clone()).unwrap_or_default()
-            } else {
-                build_diff_mermaid_html("unified", Some(o_code), Some(nc), "")
-            }
-        } else {
-            build_diff_mermaid_html("unified", Some(o_code), None, "")
-        }
-    });
-
-    let restored_unified = re_new_single.replace_all(&u4, |caps: &regex::Captures| {
-        let n_idx: usize = caps[1].parse().unwrap_or(0);
-        let n_code = new_blocks.get(n_idx).map(|b| b.raw_code.as_str()).unwrap_or("");
-        let o_code = old_blocks.get(n_idx).map(|b| b.raw_code.as_str());
-        if let Some(oc) = o_code {
-            if oc == n_code {
-                new_blocks.get(n_idx).map(|b| b.full_html.clone()).unwrap_or_default()
-            } else {
-                build_diff_mermaid_html("unified", Some(oc), Some(n_code), "")
-            }
-        } else {
-            build_diff_mermaid_html("unified", None, Some(n_code), "")
-        }
-    }).to_string();
-
-    // 2. left_html の復元（旧側：新にない削除ノードを赤色表示するための left モード）
-    let l1 = re_old_del.replace_all(&left_html, |caps: &regex::Captures| {
-        let o_idx: usize = caps[1].parse().unwrap_or(0);
-        let o_code = old_blocks.get(o_idx).map(|b| b.raw_code.as_str()).unwrap_or("");
-        let n_code = new_blocks.get(o_idx).map(|b| b.raw_code.as_str());
-        build_diff_mermaid_html("left", Some(o_code), n_code, "")
-    });
-    let restored_left = re_old_single.replace_all(&l1, |caps: &regex::Captures| {
-        let o_idx: usize = caps[1].parse().unwrap_or(0);
-        let o_code = old_blocks.get(o_idx).map(|b| b.raw_code.as_str()).unwrap_or("");
-        let n_code = new_blocks.get(o_idx).map(|b| b.raw_code.as_str());
-        if let Some(nc) = n_code {
-            if nc == o_code {
-                old_blocks.get(o_idx).map(|b| b.full_html.clone()).unwrap_or_default()
-            } else {
-                build_diff_mermaid_html("left", Some(o_code), Some(nc), "")
-            }
-        } else {
-            build_diff_mermaid_html("left", Some(o_code), None, "")
-        }
-    }).to_string();
-
-    // 3. right_html の復元（新側：旧にない追加ノードを緑色表示するための right モード）
-    let r1 = re_new_ins.replace_all(&right_html, |caps: &regex::Captures| {
-        let n_idx: usize = caps[1].parse().unwrap_or(0);
-        let n_code = new_blocks.get(n_idx).map(|b| b.raw_code.as_str()).unwrap_or("");
-        let o_code = old_blocks.get(n_idx).map(|b| b.raw_code.as_str());
-        build_diff_mermaid_html("right", o_code, Some(n_code), "")
-    });
-    let restored_right = re_new_single.replace_all(&r1, |caps: &regex::Captures| {
-        let n_idx: usize = caps[1].parse().unwrap_or(0);
-        let n_code = new_blocks.get(n_idx).map(|b| b.raw_code.as_str()).unwrap_or("");
-        let o_code = old_blocks.get(n_idx).map(|b| b.raw_code.as_str());
-        if let Some(oc) = o_code {
-            if oc == n_code {
-                new_blocks.get(n_idx).map(|b| b.full_html.clone()).unwrap_or_default()
-            } else {
-                build_diff_mermaid_html("right", Some(oc), Some(n_code), "")
-            }
-        } else {
-            build_diff_mermaid_html("right", None, Some(n_code), "")
-        }
-    }).to_string();
-
-    (restored_unified, restored_left, restored_right)
+fn is_structural_tag(tag: &str) -> bool {
+    let lower = tag.to_lowercase();
+    let name = lower.trim_start_matches("</").trim_start_matches('<');
+    let token = name
+        .split(|c: char| c.is_whitespace() || c == '>')
+        .next()
+        .unwrap_or("");
+    matches!(
+        token,
+        "table" | "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "pre" | "code" | "div"
+    )
 }
 
 fn generate_html_diffs(old_html: &str, new_html: &str) -> (String, String, String) {
-    // 0. Mermaidブロックの保護（マスク化）
-    let (masked_old, old_blocks) = mask_mermaid_blocks(old_html, "old");
-    let (masked_new, new_blocks) = mask_mermaid_blocks(new_html, "new");
+    // 0. Mermaidブロックの保護（内容ハッシュ付きアトミックトークンへ変換）
+    let (masked_old, old_blocks) = mask_mermaid_blocks(old_html);
+    let (masked_new, new_blocks) = mask_mermaid_blocks(new_html);
 
-    // HTMLタグ、英数字単語、空白、その他の1文字（CJK文字や記号）に分割
-    let re = regex::Regex::new(r"(<[^>]+>|[a-zA-Z0-9_]+|\s+|[^<])").unwrap();
+    // HTMLタグ、HTMLエンティティ、英数字単語、空白、その他の1文字（CJK文字や記号）に分割
+    static RE_HTML_TOKEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE_HTML_TOKEN
+        .get_or_init(|| regex::Regex::new(r"(<[^>]+>|&[a-zA-Z0-9#]+;|[a-zA-Z0-9_]+|\s+|[^<])").unwrap());
     let old_parts: Vec<&str> = re.find_iter(&masked_old).map(|m| m.as_str()).collect();
     let new_parts: Vec<&str> = re.find_iter(&masked_new).map(|m| m.as_str()).collect();
 
@@ -408,19 +324,73 @@ fn generate_html_diffs(old_html: &str, new_html: &str) -> (String, String, Strin
         }
     };
 
-    let is_structural_tag = |tag: &str| -> bool {
-        let lower = tag.to_lowercase();
-        let name = lower.trim_start_matches("</").trim_start_matches('<');
-        let token = name.split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or("");
-        matches!(
-            token,
-            "table" | "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "pre" | "code" | "div"
-        )
-    };
-
     for op in diff.ops() {
-        for change in diff.iter_changes(op) {
+        let changes: Vec<_> = diff.iter_changes(op).collect();
+
+        // 同一 op 内の削除・追加 Mermaid を事前抽出し、前後テキスト変更を跨いでも1対1対応させる
+        let del_mermaids: Vec<u64> = changes
+            .iter()
+            .filter(|c| c.tag() == ChangeTag::Delete)
+            .filter_map(|c| parse_mermaid_token(c.value()))
+            .collect();
+        let ins_mermaids: Vec<u64> = changes
+            .iter()
+            .filter(|c| c.tag() == ChangeTag::Insert)
+            .filter_map(|c| parse_mermaid_token(c.value()))
+            .collect();
+        let paired_mermaid_count = del_mermaids.len().min(ins_mermaids.len());
+        let mut del_mermaid_idx = 0usize;
+        let mut ins_mermaid_idx = 0usize;
+
+        for change in &changes {
             let val = change.value();
+
+            if let Some(hash) = parse_mermaid_token(val) {
+                match change.tag() {
+                    ChangeTag::Equal => {
+                        flush_unified(&mut unified_html, &mut unified_del_buf, &mut unified_ins_buf);
+                        flush_left(&mut left_html, &mut left_del_buf);
+                        flush_right(&mut right_html, &mut right_ins_buf);
+                        if let Some(block) = old_blocks.get(&hash).or_else(|| new_blocks.get(&hash)) {
+                            unified_html.push_str(&block.full_html);
+                            left_html.push_str(&block.full_html);
+                            right_html.push_str(&block.full_html);
+                        }
+                    }
+                    ChangeTag::Delete => {
+                        let o_code = old_blocks.get(&hash).map(|b| b.raw_code.as_str());
+                        flush_left(&mut left_html, &mut left_del_buf);
+                        if del_mermaid_idx < paired_mermaid_count {
+                            // ペアの統合ビューは新側（Insert）の位置で出力し、旧側ペインのみここで出力
+                            let paired_new_hash = ins_mermaids[del_mermaid_idx];
+                            let n_code = new_blocks.get(&paired_new_hash).map(|b| b.raw_code.as_str());
+                            left_html.push_str(&build_diff_mermaid_html("left", o_code, n_code));
+                        } else {
+                            flush_unified(&mut unified_html, &mut unified_del_buf, &mut unified_ins_buf);
+                            unified_html.push_str(&build_diff_mermaid_html("unified", o_code, None));
+                            left_html.push_str(&build_diff_mermaid_html("left", o_code, None));
+                        }
+                        del_mermaid_idx += 1;
+                    }
+                    ChangeTag::Insert => {
+                        let n_code = new_blocks.get(&hash).map(|b| b.raw_code.as_str());
+                        flush_unified(&mut unified_html, &mut unified_del_buf, &mut unified_ins_buf);
+                        flush_right(&mut right_html, &mut right_ins_buf);
+                        if ins_mermaid_idx < paired_mermaid_count {
+                            let paired_old_hash = del_mermaids[ins_mermaid_idx];
+                            let o_code = old_blocks.get(&paired_old_hash).map(|b| b.raw_code.as_str());
+                            unified_html.push_str(&build_diff_mermaid_html("unified", o_code, n_code));
+                            right_html.push_str(&build_diff_mermaid_html("right", o_code, n_code));
+                        } else {
+                            unified_html.push_str(&build_diff_mermaid_html("unified", None, n_code));
+                            right_html.push_str(&build_diff_mermaid_html("right", None, n_code));
+                        }
+                        ins_mermaid_idx += 1;
+                    }
+                }
+                continue;
+            }
+
             let is_tag = val.starts_with('<') && val.ends_with('>');
 
             match change.tag() {
@@ -465,8 +435,7 @@ fn generate_html_diffs(old_html: &str, new_html: &str) -> (String, String, Strin
     flush_left(&mut left_html, &mut left_del_buf);
     flush_right(&mut right_html, &mut right_ins_buf);
 
-    // 4. Mermaidブロックの復元（差分メタデータ属性付きのHTMLに再構築）
-    restore_mermaid_blocks(unified_html, left_html, right_html, &old_blocks, &new_blocks)
+    (unified_html, left_html, right_html)
 }
 
 #[cfg(test)]
@@ -477,10 +446,7 @@ mod tests {
     fn test_generate_html_diffs() {
         let old_h = "<p>Hello <b>World</b></p>";
         let new_h = "<p>Hello <b>Rust</b></p>";
-        let (u, l, r) = generate_html_diffs(old_h, new_h);
-        println!("unified: {}", u);
-        println!("left: {}", l);
-        println!("right: {}", r);
+        let (_u, l, r) = generate_html_diffs(old_h, new_h);
         assert!(l.contains("<del class=\"diff-del\">World</del>"));
         assert!(r.contains("<ins class=\"diff-ins\">Rust</ins>"));
     }
@@ -490,8 +456,6 @@ mod tests {
         let old_h = "<table><tbody><tr><td>Row 1</td></tr><tr><td>Row 2</td></tr></tbody></table>";
         let new_h = "<table><tbody><tr><td>Row 1</td></tr></tbody></table>";
         let (u, l, _r) = generate_html_diffs(old_h, new_h);
-        println!("Deleted row in unified: {}", u);
-        println!("Deleted row in left: {}", l);
         assert!(u.contains("<tr><td><del class=\"diff-del\">Row 2</del></td></tr>"));
         assert!(l.contains("<tr><td><del class=\"diff-del\">Row 2</del></td></tr>"));
     }
@@ -501,7 +465,7 @@ mod tests {
         let old_h = "<p>Intro</p><div class=\"code-block-container code-block-mermaid\" data-lang=\"mermaid\"><div class=\"code-block-header\"><span class=\"code-block-lang\">mermaid</span></div><pre><code class=\"language-mermaid\">flowchart TD\nA --> B</code></pre></div>";
         let new_h = "<p>Intro</p><div class=\"code-block-container code-block-mermaid\" data-lang=\"mermaid\"><div class=\"code-block-header\"><span class=\"code-block-lang\">mermaid</span></div><pre><code class=\"language-mermaid\">flowchart TD\nA --> C</code></pre></div>";
         let (u, l, r) = generate_html_diffs(old_h, new_h);
-        
+
         assert!(u.contains("data-diff-mode=\"unified\""));
         assert!(u.contains("data-mermaid-old="));
         assert!(u.contains("data-mermaid-new="));
@@ -513,6 +477,33 @@ mod tests {
 
         assert!(r.contains("data-diff-mode=\"right\""));
         assert!(r.contains("<ins class=\"diff-ins\">"));
+    }
+
+    #[test]
+    fn test_mermaid_inserted_before_existing_keeps_existing_unchanged() {
+        let existing = "<div class=\"code-block-container code-block-mermaid\" data-lang=\"mermaid\"><div class=\"code-block-header\"><span class=\"code-block-lang\">mermaid</span></div><pre><code class=\"language-mermaid\">flowchart TD\nA --> B</code></pre></div>";
+        let inserted = "<div class=\"code-block-container code-block-mermaid\" data-lang=\"mermaid\"><div class=\"code-block-header\"><span class=\"code-block-lang\">mermaid</span></div><pre><code class=\"language-mermaid\">flowchart LR\nX --> Y</code></pre></div>";
+        let old_h = format!("<p>Top</p>{}", existing);
+        let new_h = format!("<p>Top</p>{}<p>Mid</p>{}", inserted, existing);
+        let (u, _l, r) = generate_html_diffs(&old_h, &new_h);
+        // 既存図は変更なしなので data-diff-mode を持たず、新規図のみ data-diff-mode を持つ
+        assert_eq!(u.matches("data-diff-mode=\"unified\"").count(), 1);
+        assert_eq!(r.matches("data-diff-mode=\"right\"").count(), 1);
+    }
+
+    #[test]
+    fn test_mermaid_modified_with_adjacent_text_change() {
+        let old_m = "<div class=\"code-block-container code-block-mermaid\" data-lang=\"mermaid\"><div class=\"code-block-header\"><span class=\"code-block-lang\">mermaid</span></div><pre><code class=\"language-mermaid\">flowchart TD\nA --> B</code></pre></div>";
+        let new_m = "<div class=\"code-block-container code-block-mermaid\" data-lang=\"mermaid\"><div class=\"code-block-header\"><span class=\"code-block-lang\">mermaid</span></div><pre><code class=\"language-mermaid\">flowchart TD\nA --> C</code></pre></div>";
+        let old_h = format!("<p>Before</p>{}", old_m);
+        let new_h = format!("<p>After</p>{}", new_m);
+        let (u, l, r) = generate_html_diffs(&old_h, &new_h);
+        // テキストと Mermaid が同一 Replace op で変更されても1つの変更ペアとして扱われること
+        assert_eq!(u.matches("data-diff-mode=\"unified\"").count(), 1);
+        assert!(u.contains("data-mermaid-old="));
+        assert!(u.contains("data-mermaid-new="));
+        assert!(l.contains("data-diff-mode=\"left\""));
+        assert!(r.contains("data-diff-mode=\"right\""));
     }
 
     #[test]
@@ -542,8 +533,18 @@ mod tests {
         assert_eq!(diff.stats.additions, 1);
         assert_eq!(diff.stats.deletions, 1);
     }
+
+    #[test]
+    fn test_compute_diff_replace_aligns_side_by_side() {
+        let old_text = "Line 1\nOld A\nLine 3";
+        let new_text = "Line 1\nNew A\nLine 3";
+        let diff = compute_diff(old_text, new_text, "", "");
+
+        assert_eq!(diff.stats.additions, 1);
+        assert_eq!(diff.stats.deletions, 1);
+        assert_eq!(diff.left_lines.len(), 3);
+        assert_eq!(diff.right_lines.len(), 3);
+        assert_eq!(diff.left_lines[1].kind, "delete");
+        assert_eq!(diff.right_lines[1].kind, "insert");
+    }
 }
-
-
-
-

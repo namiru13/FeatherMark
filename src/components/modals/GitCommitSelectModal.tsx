@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core';
 import type { GitCommitInfo } from '../../types';
 import { GitIcon, SearchIcon, CloseIcon } from '../common/Icons';
+import { HighlightMatch } from '../common/HighlightMatch';
 
 interface GitCommitSelectModalProps {
   isOpen: boolean;
@@ -10,77 +11,50 @@ interface GitCommitSelectModalProps {
   onSelectCommit: (commit: GitCommitInfo) => void;
 }
 
-function HighlightMatch({ text, query }: { text: string; query: string }) {
-  if (!query.trim()) {
-    return <span>{text}</span>;
-  }
-
-  const cleanQuery = query.trim().toLowerCase();
-  const lowerText = text.toLowerCase();
-  const matchIndex = lowerText.indexOf(cleanQuery);
-
-  if (matchIndex === -1) {
-    return <span>{text}</span>;
-  }
-
-  const before = text.substring(0, matchIndex);
-  const match = text.substring(matchIndex, matchIndex + cleanQuery.length);
-  const after = text.substring(matchIndex + cleanQuery.length);
-
-  return (
-    <span>
-      {before}
-      <mark className="quick-open-highlight">{match}</mark>
-      {after}
-    </span>
-  );
-}
-
 export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
   isOpen,
   onClose,
   filePath,
   onSelectCommit,
 }) => {
-  const [commits, setCommits] = useState<GitCommitInfo[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [loadedState, setLoadedState] = useState<{
+    filePath: string;
+    commits: GitCommitInfo[];
+    error: string | null;
+  } | null>(null);
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
+  const currentLoaded =
+    isOpen && filePath && loadedState?.filePath === filePath ? loadedState : null;
+  const commits = useMemo(() => currentLoaded?.commits ?? [], [currentLoaded]);
+  const errorMessage = currentLoaded?.error ?? null;
+  const isLoading = Boolean(isOpen && filePath && currentLoaded === null);
+
   const fileName = useMemo(() => {
     if (!filePath) return '';
     return filePath.split(/[\\/]/).pop() || filePath;
   }, [filePath]);
 
-  // モーダル表示時にコミット履歴を取得
   useEffect(() => {
     if (!isOpen || !filePath) {
-      setCommits([]);
-      setErrorMessage(null);
-      setQuery('');
-      setSelectedIndex(0);
       return;
     }
 
     let isMounted = true;
-    setIsLoading(true);
-    setErrorMessage(null);
 
     invoke<GitCommitInfo[]>('get_git_commit_history', { filePath, maxCount: 50 })
       .then((data) => {
         if (!isMounted) return;
-        setCommits(data);
-        setIsLoading(false);
+        setLoadedState({ filePath, commits: data, error: null });
       })
       .catch((err) => {
         if (!isMounted) return;
         console.error('Failed to get git commit history:', err);
-        setErrorMessage(String(err));
-        setIsLoading(false);
+        setLoadedState({ filePath, commits: [], error: String(err) });
       });
 
     const timer = setTimeout(() => {
@@ -93,7 +67,11 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
     };
   }, [isOpen, filePath]);
 
-  // 検索フィルタリング
+  const handleQueryChange = useCallback((val: string) => {
+    setQuery(val);
+    setSelectedIndex(0);
+  }, []);
+
   const filteredCommits = useMemo(() => {
     if (!query.trim()) return commits;
     const q = query.trim().toLowerCase();
@@ -106,23 +84,19 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
     );
   }, [commits, query]);
 
-  // 選択インデックスのリセット
-  useEffect(() => {
-    setSelectedIndex(0);
-  }, [query]);
+  const safeSelectedIndex =
+    filteredCommits.length > 0 ? Math.min(selectedIndex, filteredCommits.length - 1) : 0;
 
-  // 選択アイテムのスクロール追従
   useEffect(() => {
     if (!listRef.current) return;
     const activeEl = listRef.current.querySelector<HTMLDivElement>(
-      `.git-commit-item[data-index="${selectedIndex}"]`
+      `.git-commit-item[data-index="${safeSelectedIndex}"]`
     );
     if (activeEl) {
       activeEl.scrollIntoView({ block: 'nearest' });
     }
-  }, [selectedIndex]);
+  }, [safeSelectedIndex]);
 
-  // コミット選択確定
   const handleConfirmCommit = useCallback(
     (commit: GitCommitInfo) => {
       onSelectCommit(commit);
@@ -131,9 +105,11 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
     [onSelectCommit, onClose]
   );
 
-  // キーボード操作
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+        return;
+      }
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         setSelectedIndex((prev) =>
@@ -148,15 +124,15 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
         );
       } else if (e.key === 'Enter') {
         e.preventDefault();
-        if (filteredCommits.length > 0 && filteredCommits[selectedIndex]) {
-          handleConfirmCommit(filteredCommits[selectedIndex]);
+        if (filteredCommits.length > 0 && filteredCommits[safeSelectedIndex]) {
+          handleConfirmCommit(filteredCommits[safeSelectedIndex]);
         }
       } else if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
       }
     },
-    [filteredCommits, selectedIndex, handleConfirmCommit, onClose]
+    [filteredCommits, safeSelectedIndex, handleConfirmCommit, onClose]
   );
 
   if (!isOpen) return null;
@@ -168,9 +144,11 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
-        {/* ファイル情報ヘッダーバー */}
         <div className="diff-palette-base-bar">
-          <span className="diff-palette-base-tag" style={{ display: 'inline-flex', gap: '4px', alignItems: 'center' }}>
+          <span
+            className="diff-palette-base-tag"
+            style={{ display: 'inline-flex', gap: '4px', alignItems: 'center' }}
+          >
             <GitIcon /> 過去コミット履歴
           </span>
           <span className="diff-palette-base-name" title={filePath || ''}>
@@ -178,7 +156,6 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
           </span>
         </div>
 
-        {/* 検索入力欄 */}
         <div className="quick-open-header">
           <SearchIcon className="quick-open-search-icon" />
           <input
@@ -186,7 +163,7 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
             type="text"
             className="quick-open-input"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => handleQueryChange(e.target.value)}
             placeholder="コミットメッセージ、短縮ハッシュ、作成者で絞り込み..."
             spellCheck={false}
             autoComplete="off"
@@ -196,7 +173,7 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
               type="button"
               className="quick-open-clear-btn"
               onClick={() => {
-                setQuery('');
+                handleQueryChange('');
                 inputRef.current?.focus();
               }}
               title="クリア"
@@ -206,7 +183,6 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
           )}
         </div>
 
-        {/* コミット履歴リスト */}
         <div className="quick-open-list" ref={listRef}>
           {isLoading ? (
             <div className="quick-open-status">コミット履歴を取得中...</div>
@@ -216,7 +192,7 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
             </div>
           ) : filteredCommits.length > 0 ? (
             filteredCommits.map((commit, index) => {
-              const isSelected = index === selectedIndex;
+              const isSelected = index === safeSelectedIndex;
 
               return (
                 <div
@@ -242,11 +218,7 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
                       <span>
                         <HighlightMatch text={commit.date} query={query} />
                       </span>
-                      {commit.relative_date && (
-                        <>
-                          <span>({commit.relative_date})</span>
-                        </>
-                      )}
+                      {commit.relative_date && <span>({commit.relative_date})</span>}
                     </div>
                   </div>
                 </div>
@@ -259,7 +231,6 @@ export const GitCommitSelectModal: React.FC<GitCommitSelectModalProps> = ({
           )}
         </div>
 
-        {/* フッターアクションバー */}
         <div className="diff-palette-footer">
           <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
             {commits.length > 0 ? `${commits.length} 件のコミット履歴` : ''}
